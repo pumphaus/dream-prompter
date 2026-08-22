@@ -1,10 +1,9 @@
 """
 GPT Image 2 model implementation
-OpenAI's next generation image generation model
-Available through Replicate API
+OpenAI's next generation image generation model.
+Served through the OpenRouter Images API.
 """
 
-from typing import Any
 
 from i18n import _
 
@@ -20,11 +19,11 @@ from . import (
 
 
 class GPTImage2Model(BaseModel):
-    """OpenAI's GPT Image 2 model implementation for Replicate"""
+    """OpenAI GPT Image 2 model implementation for OpenRouter"""
 
     @property
     def capabilities(self) -> ModelCapability:
-        """GPT Image 2 supports generation only"""
+        """Supports generation only"""
         return ModelCapability.GENERATE
 
     @property
@@ -59,7 +58,7 @@ class GPTImage2Model(BaseModel):
 
     @property
     def name(self) -> str:
-        """Model name/identifier"""
+        """OpenRouter model name/identifier"""
         return "openai/gpt-image-2"
 
     @property
@@ -67,80 +66,9 @@ class GPTImage2Model(BaseModel):
         """Input formats accepted by the plugin for this model."""
         return ["image/png", "image/jpeg", "image/webp"]
 
-    def build_edit_input(
-        self,
-        prompt: str,
-        main_image,
-        reference_images: list | None = None,
-        user_settings: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """
-        Build input dictionary for image editing
-
-        This model does not support editing.
-        """
-        return {}
-
-    def build_generation_input(
-        self,
-        prompt: str,
-        reference_images: list | None = None,
-        user_settings: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """
-        Build input dictionary for image generation
-
-        Args:
-            prompt: Text prompt for generation
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional parameters (override user_settings)
-
-        Returns:
-            Dictionary of input parameters for the Replicate API
-        """
-        params = self.build_parameters_dict(user_settings or {})
-
-        for key, value in kwargs.items():
-            if key in params:
-                params[key] = value
-
-        model_input = {
-            "prompt": prompt,
-            "aspect_ratio": params.get("aspect_ratio", "1:1"),
-            "number_of_images": params.get("number_of_images", 1),
-            "quality": params.get("quality", "auto"),
-            "background": params.get("background", "auto"),
-            "output_compression": params.get("output_compression", 90),
-            "output_format": params.get("output_format", "webp"),
-            "moderation": params.get("moderation", "auto"),
-        }
-
-        if params.get("openai_api_key"):
-            model_input["openai_api_key"] = params["openai_api_key"]
-
-        if reference_images and len(reference_images) > 0:
-            model_input["input_images"] = reference_images
-
-        return {k: v for k, v in model_input.items() if v is not None}
-
     def get_parameter_definitions(self) -> list[ParameterDefinition]:
-        """Get list of configurable parameters for GPT Image 2"""
+        """Get list of configurable parameters for this model"""
         return [
-            ParameterDefinition(
-                name="openai_api_key",
-                param_type=ParameterType.STRING,
-                default_value="",
-                label=_("OpenAI API Key"),
-                description=_(
-                    "Your OpenAI API key (optional - uses proxy if not "
-                    "provided)"
-                ),
-                supported_modes=[ParameterMode.GENERATE],
-                is_secret=True,
-            ),
             ParameterDefinition(
                 name="aspect_ratio",
                 param_type=ParameterType.CHOICE,
@@ -151,7 +79,7 @@ class GPTImage2Model(BaseModel):
                 supported_modes=[ParameterMode.GENERATE],
             ),
             ParameterDefinition(
-                name="number_of_images",
+                name="n",
                 param_type=ParameterType.INTEGER,
                 default_value=1,
                 label=_("Number of Images"),
@@ -175,7 +103,7 @@ class GPTImage2Model(BaseModel):
                 default_value="auto",
                 label=_("Background"),
                 description=_("Set the background mode"),
-                choices=["auto", "opaque"],
+                choices=["auto", "transparent", "opaque"],
                 supported_modes=[ParameterMode.GENERATE],
             ),
             ParameterDefinition(
@@ -186,24 +114,6 @@ class GPTImage2Model(BaseModel):
                 description=_("Compression level (0-100%)"),
                 min_value=0,
                 max_value=100,
-                supported_modes=[ParameterMode.GENERATE],
-            ),
-            ParameterDefinition(
-                name="output_format",
-                param_type=ParameterType.CHOICE,
-                default_value="webp",
-                label=_("Output Format"),
-                description=_("Format of the output image"),
-                choices=["png", "jpeg", "webp"],
-                supported_modes=[ParameterMode.GENERATE],
-            ),
-            ParameterDefinition(
-                name="moderation",
-                param_type=ParameterType.CHOICE,
-                default_value="auto",
-                label=_("Moderation"),
-                description=_("Content moderation level"),
-                choices=["auto", "low"],
                 supported_modes=[ParameterMode.GENERATE],
             ),
         ]

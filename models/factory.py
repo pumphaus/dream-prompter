@@ -13,15 +13,12 @@ from . import (
     gpt_image_2,  # noqa: F401
     gpt_image_2_5_sunburst,  # noqa: F401
     grok_imagine_image_2,  # noqa: F401
-    imagen,  # noqa: F401
     nano_banana,  # noqa: F401
     nano_banana_2,  # noqa: F401
     nano_banana_3,  # noqa: F401
     nano_banana_pro,  # noqa: F401
     qwen_image,  # noqa: F401
-    qwen_image_edit_plus,  # noqa: F401
     seedream,  # noqa: F401
-    stable_diffusion_large_turbo,  # noqa: F401
 )
 
 
@@ -30,7 +27,7 @@ class ModelFactory:
 
     def __init__(self):
         """Initialize the model factory"""
-        self._default_model = "google/nano-banana"
+        self._default_model = "google/gemini-2.5-flash-image"
 
     def get_available_models(self) -> dict[str, BaseModel]:
         """
@@ -105,7 +102,7 @@ class ModelFactory:
         Get a model instance by name
 
         Args:
-            name: Model name (e.g., 'google/nano-banana')
+            name: Model name (e.g., 'google/gemini-2.5-flash-image')
 
         Returns:
             Model instance or None if not found

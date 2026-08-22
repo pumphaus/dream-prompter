@@ -1,12 +1,9 @@
 """
 Nano Banana (Google Gemini 2.5 Flash Image) model implementation
-Google's state-of-the-art image generation and editing model designed for
-fast, conversational, and multi-turn creative workflows.
-Available through Replicate API
+Google's image generation and editing model for fast conversational
+workflows. Served through the OpenRouter Images API.
 """
 
-import io
-from typing import Any
 
 from i18n import _
 
@@ -22,11 +19,11 @@ from . import (
 
 
 class NanaBananaModel(BaseModel):
-    """Google's Nano Banana model implementation for Replicate"""
+    """Google Gemini 2.5 Flash Image model implementation for OpenRouter"""
 
     @property
     def capabilities(self) -> ModelCapability:
-        """Nano Banana supports editing and generation"""
+        """Supports editing and generation"""
         return ModelCapability.BOTH
 
     @property
@@ -38,8 +35,8 @@ class NanaBananaModel(BaseModel):
     def description(self) -> str:
         """Model description"""
         return _(
-            "Google's state-of-the-art image generation and editing model "
-            "for fast, conversational workflows"
+            "Google's image generation model for fast, conversational "
+            "workflows"
         )
 
     @property
@@ -64,96 +61,16 @@ class NanaBananaModel(BaseModel):
 
     @property
     def name(self) -> str:
-        """Model name/identifier"""
-        return "google/nano-banana"
+        """OpenRouter model name/identifier"""
+        return "google/gemini-2.5-flash-image"
 
     @property
     def supported_mime_types(self) -> list[str]:
         """Input formats accepted by the plugin for this model."""
         return ["image/png", "image/jpeg", "image/webp"]
 
-    def build_edit_input(
-        self,
-        prompt: str,
-        main_image,
-        reference_images: list | None = None,
-        user_settings: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """
-        Build input dictionary for image editing
-
-        Args:
-            prompt: Text prompt for editing
-            main_image: Main image to edit (file object or bytes)
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional parameters (override user_settings)
-
-        Returns:
-            Dictionary of input parameters for the Replicate API
-        """
-        image_input = []
-
-        if isinstance(main_image, bytes):
-            image_input.append(io.BytesIO(main_image))
-        else:
-            image_input.append(main_image)
-
-        if reference_images:
-            image_input.extend(reference_images)
-
-        params = self.build_parameters_dict(user_settings or {})
-
-        for key, value in kwargs.items():
-            if key in params:
-                params[key] = value
-
-        model_input = {
-            "prompt": prompt,
-            "image_input": image_input,
-            "aspect_ratio": "match_input_image",
-            "output_format": params.get("output_format", "jpg"),
-        }
-
-        return model_input
-
-    def build_generation_input(
-        self,
-        prompt: str,
-        reference_images: list | None = None,
-        user_settings: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """
-        Build input dictionary for image generation
-
-        Args:
-            prompt: Text prompt for generation
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional parameters (override user_settings)
-
-        Returns:
-            Dictionary of input parameters for the Replicate API
-        """
-        params = self.build_parameters_dict(user_settings or {})
-
-        for key, value in kwargs.items():
-            if key in params:
-                params[key] = value
-
-        model_input = {
-            "prompt": prompt,
-            "image_input": reference_images or [],
-            "aspect_ratio": params.get("aspect_ratio", "1:1"),
-            "output_format": params.get("output_format", "jpg"),
-        }
-
-        return model_input
-
     def get_parameter_definitions(self) -> list[ParameterDefinition]:
-        """Get list of configurable parameters for Nano Banana"""
+        """Get list of configurable parameters for this model"""
         return [
             ParameterDefinition(
                 name="aspect_ratio",
@@ -176,12 +93,13 @@ class NanaBananaModel(BaseModel):
                 supported_modes=[ParameterMode.GENERATE],
             ),
             ParameterDefinition(
-                name="output_format",
-                param_type=ParameterType.CHOICE,
-                default_value="jpg",
-                label=_("Output Format"),
-                description=_("Format of the output image"),
-                choices=["jpg", "png"],
+                name="n",
+                param_type=ParameterType.INTEGER,
+                default_value=1,
+                label=_("Number of Images"),
+                description=_("Number of images to generate"),
+                min_value=1,
+                max_value=10,
                 supported_modes=[ParameterMode.BOTH],
             ),
         ]

@@ -2,11 +2,9 @@
 Nano Banana 2 (Google Gemini 3.1 Flash Image) model implementation
 Google's fast image generation model with conversational editing,
 multi-image fusion, and character consistency.
-Available through Replicate API
+Served through the OpenRouter Images API.
 """
 
-import io
-from typing import Any
 
 from i18n import _
 
@@ -22,11 +20,11 @@ from . import (
 
 
 class NanaBanana2Model(BaseModel):
-    """Google's Nano Banana 2 model implementation for Replicate"""
+    """Google Gemini 3.1 Flash Image model for OpenRouter"""
 
     @property
     def capabilities(self) -> ModelCapability:
-        """Nano Banana 2 supports editing and generation"""
+        """Supports editing and generation"""
         return ModelCapability.BOTH
 
     @property
@@ -64,104 +62,16 @@ class NanaBanana2Model(BaseModel):
 
     @property
     def name(self) -> str:
-        """Model name/identifier"""
-        return "google/nano-banana-2"
+        """OpenRouter model name/identifier"""
+        return "google/gemini-3.1-flash-image"
 
     @property
     def supported_mime_types(self) -> list[str]:
         """Input formats accepted by the plugin for this model."""
         return ["image/png", "image/jpeg", "image/webp"]
 
-    def build_edit_input(
-        self,
-        prompt: str,
-        main_image,
-        reference_images: list | None = None,
-        user_settings: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """
-        Build input dictionary for image editing
-
-        Args:
-            prompt: Text prompt for editing
-            main_image: Main image to edit (file object or bytes)
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional parameters (override user_settings)
-
-        Returns:
-            Dictionary of input parameters for the Replicate API
-        """
-        image_input = []
-
-        if isinstance(main_image, bytes):
-            image_input.append(io.BytesIO(main_image))
-        else:
-            image_input.append(main_image)
-
-        if reference_images:
-            image_input.extend(
-                reference_images[: self.max_reference_images_edit]
-            )
-
-        params = self.build_parameters_dict(user_settings or {})
-
-        for key, value in kwargs.items():
-            if key in params:
-                params[key] = value
-
-        model_input = {
-            "prompt": prompt,
-            "image_input": image_input,
-            "resolution": params.get("resolution", "1K"),
-            "aspect_ratio": "match_input_image",
-            "output_format": params.get("output_format", "jpg"),
-            "google_search": params.get("google_search", False),
-            "image_search": params.get("image_search", False),
-        }
-
-        return model_input
-
-    def build_generation_input(
-        self,
-        prompt: str,
-        reference_images: list | None = None,
-        user_settings: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """
-        Build input dictionary for image generation
-
-        Args:
-            prompt: Text prompt for generation
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional parameters (override user_settings)
-
-        Returns:
-            Dictionary of input parameters for the Replicate API
-        """
-        params = self.build_parameters_dict(user_settings or {})
-
-        for key, value in kwargs.items():
-            if key in params:
-                params[key] = value
-
-        model_input = {
-            "prompt": prompt,
-            "image_input": reference_images or [],
-            "resolution": params.get("resolution", "1K"),
-            "aspect_ratio": params.get("aspect_ratio", "1:1"),
-            "output_format": params.get("output_format", "jpg"),
-            "google_search": params.get("google_search", False),
-            "image_search": params.get("image_search", False),
-        }
-
-        return model_input
-
     def get_parameter_definitions(self) -> list[ParameterDefinition]:
-        """Get list of configurable parameters for Nano Banana 2"""
+        """Get list of configurable parameters for this model"""
         return [
             ParameterDefinition(
                 name="resolution",
@@ -169,8 +79,8 @@ class NanaBanana2Model(BaseModel):
                 default_value="1K",
                 label=_("Resolution"),
                 description=_(
-                    "Resolution of the generated image. "
-                    "Higher resolutions take longer to generate."
+                    "Resolution of the generated image. Higher resolutions "
+                    "take longer to generate."
                 ),
                 choices=["1K", "2K", "4K"],
                 supported_modes=[ParameterMode.BOTH],
@@ -183,8 +93,10 @@ class NanaBanana2Model(BaseModel):
                 description=_("Aspect ratio of the generated image"),
                 choices=[
                     "1:1",
+                    "1:2",
                     "1:4",
                     "1:8",
+                    "2:1",
                     "2:3",
                     "3:2",
                     "3:4",
@@ -200,34 +112,13 @@ class NanaBanana2Model(BaseModel):
                 supported_modes=[ParameterMode.GENERATE],
             ),
             ParameterDefinition(
-                name="output_format",
-                param_type=ParameterType.CHOICE,
-                default_value="jpg",
-                label=_("Output Format"),
-                description=_("Format of the output image"),
-                choices=["jpg", "png"],
-                supported_modes=[ParameterMode.BOTH],
-            ),
-            ParameterDefinition(
-                name="google_search",
-                param_type=ParameterType.BOOLEAN,
-                default_value=False,
-                label=_("Google Search"),
-                description=_(
-                    "Use Google Web Search grounding to generate images "
-                    "based on real-time information"
-                ),
-                supported_modes=[ParameterMode.BOTH],
-            ),
-            ParameterDefinition(
-                name="image_search",
-                param_type=ParameterType.BOOLEAN,
-                default_value=False,
-                label=_("Image Search"),
-                description=_(
-                    "Use Google Image Search grounding to find web images "
-                    "as visual context for generation"
-                ),
+                name="n",
+                param_type=ParameterType.INTEGER,
+                default_value=1,
+                label=_("Number of Images"),
+                description=_("Number of images to generate"),
+                min_value=1,
+                max_value=10,
                 supported_modes=[ParameterMode.BOTH],
             ),
         ]

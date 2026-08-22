@@ -5,7 +5,7 @@ Defines interfaces and implementations for different AI models
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Literal
+from typing import Any
 
 
 class ModelCapability(Enum):
@@ -176,15 +176,6 @@ class BaseModel(ABC):
         """Human-readable model name"""
 
     @property
-    def file_encoding_strategy(self) -> Literal["base64", "url"] | None:
-        """
-        How file inputs are sent to Replicate (None = client default)
-
-        Models whose runners validate inputs by URL extension need
-        "base64" so the MIME type travels inside a data URI instead.
-        """
-        return None
-
     @property
     @abstractmethod
     def max_file_size_mb(self) -> int:
@@ -215,7 +206,6 @@ class BaseModel(ABC):
         """Required format when transparent_background is enabled, if any."""
         return None
 
-    @abstractmethod
     def build_edit_input(
         self,
         prompt: str,
@@ -225,21 +215,19 @@ class BaseModel(ABC):
         **kwargs,
     ) -> dict[str, Any]:
         """
-        Build input dictionary for image editing
+        Build the OpenRouter-style request body for image editing.
 
-        Args:
-            prompt: Text prompt for editing
-            main_image: Main image to edit (file object or bytes)
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional model-specific parameters
-                (override user_settings)
+        Because request assembly (model, parameters, and base64 reference
+        images) is centralized in :mod:`api`, this default only merges the
+        prompt, the model's configured parameters, and any overrides.
+        Models no longer need to override this method; ``reference_images``
+        and ``main_image`` are handled at the API layer.
 
         Returns:
-            Dictionary of input parameters for the model API
+            Dictionary of OpenRouter image request fields the model supports.
         """
+        return self._build_request_body(prompt, user_settings, **kwargs)
 
-    @abstractmethod
     def build_generation_input(
         self,
         prompt: str,
@@ -248,18 +236,43 @@ class BaseModel(ABC):
         **kwargs,
     ) -> dict[str, Any]:
         """
-        Build input dictionary for image generation
+        Build the OpenRouter request body for image generation.
 
-        Args:
-            prompt: Text prompt for generation
-            reference_images: Optional list of reference image file objects
-            user_settings: User's saved settings for this model
-            **kwargs: Additional model-specific parameters
-                (override user_settings)
+        Request assembly (model, parameters, base64 reference inputs) is
+        centralized in :mod:`api`; this default only merges the prompt,
+        configured parameters, and any caller overrides.
 
         Returns:
-            Dictionary of input parameters for the model API
+            dict of OpenRouter parameters fields for this model.
         """
+        return self._build_request_body(prompt, user_settings, **kwargs)
+
+    def _build_request_body(
+        self,
+        prompt: str,
+        user_settings: dict[str, Any] | None = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """
+        Build a request body from accumulated parameters.
+
+        Args:
+            prompt: Text prompt
+            user_settings: User's saved settings for this model
+            **kwargs: Additional parameters (override user_settings)
+
+        Returns:
+            Dict of OpenRouter request fields (dropping None values).
+        """
+        params = self.build_parameters_dict(user_settings or {})
+        for key, value in kwargs.items():
+            params[key] = value
+
+        request: dict[str, Any] = {"prompt": prompt}
+        for key, value in params.items():
+            if value is not None:
+                request[key] = value
+        return request
 
     def build_parameters_dict(
         self, user_settings: dict[str, Any] | None = None
