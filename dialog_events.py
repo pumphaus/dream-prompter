@@ -118,7 +118,7 @@ class DreamPrompterEventHandler:
         prompt_text = self.dialog.get_prompt()
 
         if not api_key:
-            self.show_error(_("Please enter your Replicate API key"))
+            self.show_error(_("Please enter your OpenRouter API key"))
             return
 
         if not prompt_text:

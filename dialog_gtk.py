@@ -393,7 +393,7 @@ class DreamPrompterUI:
         section_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
         title_label = Gtk.Label()
-        title_label.set_markup(f"<b>{_('Replicate API Key')}</b>")
+        title_label.set_markup(f"<b>{_('OpenRouter API Key')}</b>")
         title_label.set_halign(Gtk.Align.START)
         section_box.pack_start(title_label, False, False, 0)
 
@@ -402,7 +402,7 @@ class DreamPrompterUI:
         )
 
         self.api_key_entry = Gtk.Entry()
-        placeholder = _("Enter your Replicate API key")
+        placeholder = _("Enter your OpenRouter API key")
         self.api_key_entry.set_placeholder_text(placeholder)
         self.api_key_entry.set_visibility(False)
         self.api_key_entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
@@ -421,8 +421,8 @@ class DreamPrompterUI:
         section_box.pack_start(key_container, False, False, 0)
 
         help_label = Gtk.Label()
-        help_url = "https://replicate.com/account/api-tokens"
-        help_text = _('Get your API key from <a href="{url}">Replicate</a>')
+        help_url = "https://openrouter.ai/keys"
+        help_text = _('Get your API key from <a href="{url}">OpenRouter</a>')
         help_text = help_text.format(url=help_url)
         help_label.set_markup(f"<small>{help_text}</small>")
         help_label.set_halign(Gtk.Align.START)

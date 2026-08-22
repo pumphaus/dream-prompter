@@ -10,7 +10,7 @@ from typing import Any
 from gi.repository import GdkPixbuf, GLib
 
 import integrator
-from api import ReplicateAPI
+from api import OpenRouterImagesAPI
 from dialog_gtk import DreamPrompterUI
 from i18n import _, ngettext
 
@@ -87,7 +87,7 @@ class DreamPrompterThreads:
         Start image editing in background thread
 
         Args:
-            api_key: Replicate API key
+            api_key: OpenRouter API key
             prompt: Text prompt for image editing
             reference_images: Optional list of reference image paths
             model_name: Optional model name to use
@@ -133,7 +133,7 @@ class DreamPrompterThreads:
         Start image generation in background thread
 
         Args:
-            api_key: Replicate API key
+            api_key: OpenRouter API key
             prompt: Text prompt for image generation
             reference_images: Optional list of reference image paths
             model_name: Optional model name to use
@@ -171,7 +171,7 @@ class DreamPrompterThreads:
         Edit image in background thread
 
         Args:
-            api_key: Replicate API key
+            api_key: OpenRouter API key
             prompt: Text prompt for image editing
             reference_images: List of reference image paths
             model_name: Optional model name to use
@@ -187,7 +187,7 @@ class DreamPrompterThreads:
                 )
                 return
 
-            api = ReplicateAPI(api_key, model_name)
+            api = OpenRouterImagesAPI(api_key, model_name)
 
             def progress_callback(
                 message: str, percentage: float | None = None
@@ -240,7 +240,7 @@ class DreamPrompterThreads:
         Generate image in background thread
 
         Args:
-            api_key: Replicate API key
+            api_key: OpenRouter API key
             prompt: Text prompt for image generation
             reference_images: List of reference image paths
             model_name: Optional model name to use
@@ -250,7 +250,7 @@ class DreamPrompterThreads:
                 GLib.idle_add(self._handle_cancelled)
                 return
 
-            api = ReplicateAPI(api_key, model_name)
+            api = OpenRouterImagesAPI(api_key, model_name)
 
             def progress_callback(
                 message: str, percentage: float | None = None

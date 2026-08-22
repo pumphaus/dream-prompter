@@ -2,7 +2,7 @@
 
 """
 Dream Prompter - AI Image Generation GIMP Plugin
-A GIMP plugin for AI-powered image creation/editing using Replicate's
+A GIMP plugin for AI-powered image creation/editing using OpenRouter's
 advanced AI models
 """
 
@@ -22,7 +22,7 @@ from i18n import DOMAIN, _  # noqa: E402
 
 PLUGIN_NAME = "dream-prompter"
 PLUGIN_VERSION = "1.8.0"
-PLUGIN_DESCRIPTION = "AI-powered image creation/editing with Replicate models"
+PLUGIN_DESCRIPTION = "AI-powered image creation/editing with OpenRouter models"
 
 
 class DreamPrompter(Gimp.PlugIn):
@@ -41,10 +41,10 @@ class DreamPrompter(Gimp.PlugIn):
             procedure.set_image_types("*")
             procedure.set_sensitivity_mask(Gimp.ProcedureSensitivityMask.ALWAYS)
             procedure.set_documentation(
-                _("AI-powered image creation/editing with Replicate models"),
+                _("AI-powered image creation/editing with OpenRouter models"),
                 _(
                     "Transform existing images or generate new images using "
-                    "advanced AI models from Replicate with natural language "
+                    "advanced AI models from OpenRouter with natural language "
                     "prompts. Choose from multiple models including "
                     "Flux 2 Pro, GPT Image 1.5, GPT Image 2, "
                     "GPT Image 2.5 Sunburst, "

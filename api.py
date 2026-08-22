@@ -14,11 +14,6 @@ URLs, and expects image inputs as base64 data-URIs inside a single
 ``input_references`` array. This module uses only the Python standard
 library (``urllib`` + ``base64`` + ``json``), so no extra PyPI package is
 required to talk to OpenRouter.
-
-NOTE: callers in ``dialog_threads.py`` still import the legacy
-``ReplicateAPI`` name. A backward-compatible alias is defined at the bottom
-of this module; remove it once all callers are migrated to
-``OpenRouterImagesAPI``.
 """
 
 import base64
@@ -589,8 +584,3 @@ class OpenRouterImagesAPI:
         except Exception as e:
             print(f"Error downloading from URL {url}: {e}")
             return None
-
-
-# Backward-compatible alias for code (e.g. dialog_threads.py) that still
-# references the legacy name. Remove once all callers are migrated.
-ReplicateAPI = OpenRouterImagesAPI
