@@ -3,22 +3,15 @@ Model factory for Dream Prompter plugin
 Provides easy access to model instances and management
 """
 
-# Import models to register them
+# Import discovery to register models at runtime (no static model files)
 from . import (
     BaseModel,
-    flux_pro,  # noqa: F401
     get_all_models,
     get_model,
-    gpt_image,  # noqa: F401
-    gpt_image_2,  # noqa: F401
-    gpt_image_2_5_sunburst,  # noqa: F401
-    grok_imagine_image_2,  # noqa: F401
-    nano_banana,  # noqa: F401
-    nano_banana_2,  # noqa: F401
-    nano_banana_3,  # noqa: F401
-    nano_banana_pro,  # noqa: F401
-    qwen_image,  # noqa: F401
-    seedream,  # noqa: F401
+)
+from .discovery import (
+    DiscoveredModel,  # noqa: F401
+    discover_and_register,  # noqa: F401
 )
 
 
@@ -57,20 +50,26 @@ class ModelFactory:
 
     def get_default_model(self) -> BaseModel:
         """
-        Get the default model instance
+        Get the default model instance.
+
+        Falls back to the first available model when the named default is
+        not in the registry (e.g. before discovery has completed).
 
         Returns:
             Default model instance
 
         Raises:
-            RuntimeError: If default model is not available
+            RuntimeError: If no models are registered at all
         """
         model = get_model(self._default_model)
-        if not model:
-            raise RuntimeError(
-                f"Default model '{self._default_model}' not found"
-            )
-        return model
+        if model:
+            return model
+        models = get_all_models()
+        if models:
+            return next(iter(models.values()))
+        raise RuntimeError(
+            f"Default model '{self._default_model}' not found"
+        )
 
     def get_models_for_context(
         self, has_image: bool = False

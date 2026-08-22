@@ -1,0 +1,384 @@
+"""
+OpenRouter model auto-discovery for Dream Prompter.
+
+Queries the dedicated Image Models API (GET /images/models) and, for each
+model, its per-endpoint records (GET /images/models/{id}/endpoints), then
+builds :class:`~models.BaseModel` instances dynamically and registers them in
+the global model registry.
+
+Discovery is best-effort: any failure (bad/absent API key, network error)
+leaves the static registry untouched so the plugin still ships with its
+hand-written model definitions as a fallback.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+from . import (
+    BaseModel,
+    ModelCapability,
+    OutputFormat,
+    ParameterDefinition,
+    ParameterType,
+    register_model,
+)
+
+# Discovery endpoints (relative to https://openrouter.ai/api/v1).
+API_BASE_URL = "https://openrouter.ai/api/v1"
+IMAGE_MODELS_PATH = "/images/models"
+REQUEST_TIMEOUT_SECONDS = 15
+DISCOVERY_TIMEOUT_SECONDS = 15
+
+# Parameters the OpenRouter Images API recognizes. Anything outside this set
+# is rejected with a 400, and the request layer in ``api.py`` already drops
+# unknown keys, so we only surface known-good fields from discovery.
+KNOWN_IMAGE_FIELDS = {
+    "n",
+    "resolution",
+    "aspect_ratio",
+    "size",
+    "quality",
+    "output_format",
+    "background",
+    "output_compression",
+    "seed",
+    "stream",
+}
+
+# Fields that are meaningless to expose as user-tunable parameters in a GUI
+# (handled elsewhere or not parameterizable).
+_NON_PARAMETER_FIELDS = {"model", "prompt", "input_references"}
+
+# Known parameters -> the plugin-side parameter name used in requests. Most
+# discovery keys already match the request field names, so this is the
+# identity mapping.
+PARAMETER_TO_REQUEST = {
+    "aspect_ratio": "aspect_ratio",
+    "output_format": "output_format",
+    "resolution": "resolution",
+    "quality": "quality",
+    "background": "background",
+    "output_compression": "output_compression",
+    "seed": "seed",
+    "n": "n",
+    "size": "size",
+    "stream": "stream",
+}
+
+# Plugin-side output format values -> OpenRouter enum values.
+OUTPUT_FORMAT_ALIASES = {"jpg": "jpeg"}
+
+# Common default output formats per supported format enum.
+_SUPPORTED_FORMAT_ENUMS = {
+    "png": OutputFormat.PNG,
+    "jpg": OutputFormat.JPEG,
+    "jpeg": OutputFormat.JPEG,
+    "webp": OutputFormat.WEBP,
+}
+
+
+def _request_json(url: str, api_key: str) -> dict[str, Any] | None:
+    """Authenticated GET returning parsed JSON (or None on error)."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=DISCOVERY_TIMEOUT_SECONDS
+        ) as response:
+            return json.loads(response.read().decode("utf-8", "replace"))
+    except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as e:
+        print(f"Dream Prompter discovery request failed for {url}: {e}")
+        return None
+
+
+class Discoverer:
+    """Thin client for the OpenRouter Image Models discovery endpoints."""
+
+    def __init__(self, api_key: str, base_url: str) -> None:
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """Return the raw ``data`` array of GET /images/models."""
+        data = _request_json(
+            f"{self.base_url}{IMAGE_MODELS_PATH}", self.api_key
+        )
+        if not data:
+            return []
+        items = data.get("data") or []
+        return [item for item in items if isinstance(item, dict)]
+
+    def list_endpoints(self, model_id: str) -> list[dict[str, Any]]:
+        """Return the raw per-endpoint records for a model (empty on error)."""
+        url = (
+            f"{self.base_url}{IMAGE_MODELS_PATH}/{model_id}/endpoints"
+        )
+        data = _request_json(url, self.api_key)
+        if not data:
+            return []
+        endpoints = data.get("endpoints") or []
+        return [ep for ep in endpoints if isinstance(ep, dict)]
+
+
+def _intersect_parameters(
+    endpoints: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """
+    Compute the set of parameters supported by *every* endpoint.
+
+    ``supported_parameters`` on the model-level union lists parameters
+    accepted by at least one endpoint. Because OpenRouter may route among any
+    of a model's providers, we only expose parameters supported by all
+    endpoints to avoid sending a field one provider rejects.
+    """
+    if not endpoints:
+        return {}
+    intersection: dict[str, dict[str, Any]] | None = None
+    for ep in endpoints:
+        params = ep.get("supported_parameters") or {}
+        if not isinstance(params, dict):
+            continue
+        if intersection is None:
+            intersection = dict(params)
+        else:
+            for key in list(intersection.keys()):
+                if key not in params:
+                    del intersection[key]
+    return intersection or {}
+
+
+def _descriptor_to_parameter(
+    name: str,
+    descriptor: dict[str, Any],
+    request_name: str,
+) -> ParameterDefinition | None:
+    """
+    Convert a OpenRouter capability descriptor to a ParameterDefinition.
+
+    A descriptor is one of:
+      * ``{type: "boolean"}``
+      * ``{type: "enum", values: [...]}``
+      * ``{type: "range", min, max}``
+    """
+    desc_type = descriptor.get("type")
+
+    if desc_type == "boolean":
+        # "Present means the parameter is accepted."
+        return ParameterDefinition(
+            name=request_name,
+            param_type=ParameterType.BOOLEAN,
+            default_value=False,
+            label=name,
+        )
+
+    if desc_type == "enum":
+        values = descriptor.get("values") or []
+        if not values or not all(
+            isinstance(v, str) for v in values
+        ):
+            return None
+        return ParameterDefinition(
+            name=request_name,
+            param_type=ParameterType.CHOICE,
+            default_value=values[0],
+            label=name,
+            choices=list(values),
+        )
+
+    if desc_type == "range":
+        min_value = descriptor.get("min")
+        max_value = descriptor.get("max")
+        if (
+            not isinstance(min_value, (int, float))
+            or not isinstance(max_value, (int, float))
+        ):
+            return None
+        is_float = (
+            isinstance(min_value, float) or isinstance(max_value, float)
+        )
+        return ParameterDefinition(
+            name=request_name,
+            param_type=(
+                ParameterType.FLOAT if is_float else ParameterType.INTEGER
+            ),
+            default_value=min_value,
+            label=name,
+            min_value=min_value,
+            max_value=max_value,
+            step=1 if not is_float else None,
+        )
+
+    return None
+
+
+def _derive_capabilities(modalities: dict[str, Any]) -> ModelCapability:
+    """Derive ModelCapability from input/output modalities."""
+    inputs = modalities.get("input_modalities") or []
+    outputs = modalities.get("output_modalities") or []
+    can_generate = "image" in outputs
+    can_edit = can_generate and "image" in inputs
+    if can_edit:
+        return ModelCapability.BOTH
+    if can_generate:
+        return ModelCapability.GENERATE
+    return ModelCapability.GENERATE
+
+
+class DiscoveredModel(BaseModel):
+    """
+    A BaseModel synthesized from OpenRouter discovery data.
+
+    This is the dynamic analogue of the hand-written model modules. Request
+    assembly (prompt/model/references) is centralized in :mod:`api`, so this
+    class only supplies the metadata and parameter definitions that the rest
+    of the plugin consumes.
+    """
+
+    def __init__(
+        self,
+        model_id: str,
+        name: str,
+        description: str,
+        capabilities: ModelCapability,
+        parameter_definitions: list[ParameterDefinition],
+        max_reference_images: int = 10,
+    ) -> None:
+        self._id = model_id
+        self._name = name or model_id
+        self._description = description or ""
+        self._capabilities = capabilities
+        self._parameter_definitions = parameter_definitions
+        self._max_reference_images = max_reference_images
+
+    @property
+    def capabilities(self) -> ModelCapability:
+        return self._capabilities
+
+    @property
+    def default_output_format(self) -> OutputFormat:
+        return OutputFormat.PNG
+
+    @property
+    def description(self) -> str:
+        return self._description
+
+    @property
+    def display_name(self) -> str:
+        return self._name
+
+    @property
+    def max_file_size_mb(self) -> int:
+        return 10
+
+    @property
+    def max_reference_images(self) -> int:
+        return self._max_reference_images
+
+    @property
+    def name(self) -> str:
+        return self._id
+
+    @property
+    def supported_mime_types(self) -> list[str]:
+        return ["image/png", "image/jpeg", "image/webp"]
+
+    def get_parameter_definitions(self) -> list[ParameterDefinition]:
+        return list(self._parameter_definitions)
+
+
+def build_model_from_record(
+    model_data: dict[str, Any],
+    endpoints: list[dict[str, Any]],
+) -> DiscoveredModel | None:
+    """
+    Build a DiscoveredModel from one discovery record + its endpoints.
+
+    Returns None if the model cannot produce images (mismatched modalities).
+    """
+    model_id = model_data.get("id")
+    if not model_id or not isinstance(model_id, str):
+        return None
+
+    architecture = model_data.get("architecture") or {}
+    outputs = architecture.get("output_modalities") or []
+    if "image" not in outputs:
+        return None
+
+    # Definitive per-endpoint parameter support: the intersection across all
+    # endpoints, since OpenRouter may route among any of a model's providers.
+    # Only fall back to the model-level union when no endpoint records are
+    # available (e.g. endpoints fetch failed); the union is a coarse superset
+    # and would otherwise re-add parameters some providers reject.
+    discovered_params = _intersect_parameters(endpoints)
+    if not discovered_params:
+        model_level = model_data.get("supported_parameters") or {}
+        if isinstance(model_level, dict):
+            discovered_params = dict(model_level)
+
+    parameters: list[ParameterDefinition] = []
+    for key, descriptor in discovered_params.items():
+        if not isinstance(descriptor, dict):
+            continue
+        if key in _NON_PARAMETER_FIELDS:
+            continue
+        if key not in KNOWN_IMAGE_FIELDS:
+            continue
+        request_name = PARAMETER_TO_REQUEST.get(key, key)
+        param = _descriptor_to_parameter(key, descriptor, request_name)
+        if param is not None:
+            parameters.append(param)
+
+    capabilities = _derive_capabilities(architecture)
+
+    return DiscoveredModel(
+        model_id=model_id,
+        name=model_data.get("name") or model_id,
+        description=model_data.get("description") or "",
+        capabilities=capabilities,
+        parameter_definitions=parameters,
+    )
+
+
+def discover_and_register(
+    api_key: str, base_url: str = API_BASE_URL
+) -> int:
+    """
+    Discover OpenRouter image models and register them in the registry.
+
+    Best-effort: any failure returns 0 and leaves existing (static) models
+    untouched. Returns the number of newly registered image models.
+    """
+    if not api_key or not api_key.strip():
+        return 0
+
+    try:
+        discoverer = Discoverer(api_key, base_url)
+        models = discoverer.list_models()
+        if not models:
+            return 0
+
+        registered = 0
+        for model_data in models:
+            model_id = model_data.get("id")
+            if not model_id:
+                continue
+            endpoints = discoverer.list_endpoints(str(model_id))
+            model = build_model_from_record(model_data, endpoints)
+            if model is not None:
+                register_model(model)
+                registered += 1
+
+        return registered
+    except Exception as e:
+        print(f"Dream Prompter model discovery failed: {e}")
+        return 0

@@ -3,13 +3,23 @@ Event handlers for Dream Prompter dialog
 Handles all user interactions and UI events
 """
 
+import threading
+
 from gi.repository import GLib, Gtk
 
 from dialog_threads import DreamPrompterThreads
 from i18n import _, ngettext
 from image_validation import InputValidationError, validate_request
-from models.factory import get_default_model, get_model_by_name
+from models.factory import (
+    discover_and_register,
+    get_default_model,
+    get_model_by_name,
+)
 from settings import load_settings, store_settings
+
+# Delay (ms) after the user stops typing an API key before triggering model
+# discovery, so we don't fire an HTTP request on every keystroke.
+API_KEY_DISCOVERY_DEBOUNCE_MS = 700
 
 MIME_TYPE_LABELS = {
     "image/gif": "GIF",
@@ -29,7 +39,13 @@ class DreamPrompterEventHandler:
         self.image = image
         self.drawable = drawable
         self.ui.event_handler = self
-        self.model = get_default_model()
+        try:
+            self.model = get_default_model()
+        except RuntimeError:
+            # Registry is empty until async discovery populates it.
+            self.model = None
+        self._discovery_timeout_id = None
+        self._discovery_in_flight = False
 
         self.threads = DreamPrompterThreads(ui, image, drawable)
         self.threads.set_callbacks(
@@ -98,6 +114,52 @@ class DreamPrompterEventHandler:
     def on_api_key_changed(self, _entry):
         """Handle API key changes"""
         self.update_generate_button_state()
+        self._schedule_discovery()
+
+    def _schedule_discovery(self):
+        """Debounce-trigger model discovery from the typed API key."""
+        api_key = self.dialog.get_api_key()
+        if not api_key or self._discovery_in_flight:
+            return
+        if self._discovery_timeout_id is not None:
+            GLib.source_remove(self._discovery_timeout_id)
+            self._discovery_timeout_id = None
+
+        def on_timeout():
+            self._discovery_timeout_id = None
+            self._run_discovery(api_key)
+            return GLib.SOURCE_REMOVE
+
+        self._discovery_timeout_id = GLib.timeout_add(
+            API_KEY_DISCOVERY_DEBOUNCE_MS, on_timeout
+        )
+
+    def _run_discovery(self, api_key: str):
+        """Run discovery off the main thread, then refresh the UI."""
+        if self._discovery_in_flight:
+            return
+        self._discovery_in_flight = True
+
+        def worker():
+            registered = 0
+            try:
+                registered = discover_and_register(api_key)
+            except Exception as e:
+                print(f"Dream Prompter: model discovery failed: {e}")
+            GLib.idle_add(
+                self._finish_discovery, api_key, registered
+            )
+
+        threading.Thread(
+            target=worker, name="dream-prompter-discovery", daemon=True
+        ).start()
+
+    def _finish_discovery(self, api_key: str, registered: int):
+        """Refresh the dropdown if this key is still the active one."""
+        self._discovery_in_flight = False
+        if registered > 0 and self.dialog.get_api_key() == api_key:
+            self.ui.refresh_model_dropdown()
+        return GLib.SOURCE_REMOVE
 
     def on_cancel(self, _button):
         """Handle cancel button click"""
@@ -129,6 +191,13 @@ class DreamPrompterEventHandler:
         edit_active = edit_radio and edit_radio.get_active()
         if edit_active and not self.drawable:
             self.show_error(_("Edit mode requires a selected layer"))
+            return
+
+        if not self.model:
+            # Discovery is still pending or failed; nothing to run against.
+            self.show_error(
+                _("No models available. Check your OpenRouter API key.")
+            )
             return
 
         mode = self.dialog.get_current_mode()
@@ -184,6 +253,10 @@ class DreamPrompterEventHandler:
         if not self.ui.edit_mode_radio:
             return
 
+        if not self.model:
+            # No models yet (discovery pending/failed); nothing to limit.
+            return
+
         if self.ui.edit_mode_radio.get_active():
             if self.ui.generate_btn:
                 self.ui.generate_btn.set_label(_("Generate Edit"))
@@ -219,6 +292,10 @@ class DreamPrompterEventHandler:
 
         dialog.add_button(_("Cancel"), Gtk.ResponseType.CANCEL)
         dialog.add_button(_("Select"), Gtk.ResponseType.OK)
+
+        if not self.model:
+            dialog.destroy()
+            return
 
         mime_types = self.model.supported_mime_types
         if mime_types:

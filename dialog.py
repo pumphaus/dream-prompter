@@ -80,6 +80,9 @@ class DreamPrompterDialog(GimpUi.Dialog):
 
             if settings.get("api_key") and self.ui.api_key_entry:
                 self.ui.api_key_entry.set_text(str(settings["api_key"]))
+                # Setting the text emits "changed", which schedules async
+                # model discovery via the debounced handler in
+                # dialog_events.py; the dropdown refresh also happens there.
 
             if "api_key_visible" in settings and self.ui.toggle_visibility_btn:
                 api_key_visible = bool(settings["api_key_visible"])
@@ -100,12 +103,21 @@ class DreamPrompterDialog(GimpUi.Dialog):
 
                 if stored_model and stored_model in available_models:
                     model_to_select = stored_model
-                else:
-                    default_model = get_default_model()
-                    if default_model.name in available_models:
+                elif available_models:
+                    default_model = None
+                    try:
+                        default_model = get_default_model()
+                    except RuntimeError:
+                        pass
+                    if (
+                        default_model
+                        and default_model.name in available_models
+                    ):
                         model_to_select = default_model.name
-                    elif available_models:
-                        model_to_select = next(iter(available_models.keys()))
+                    else:
+                        model_to_select = next(
+                            iter(available_models.keys())
+                        )
 
                 if model_to_select:
                     self.ui.set_selected_model(model_to_select)
