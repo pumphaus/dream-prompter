@@ -556,7 +556,7 @@ $env:LANGUAGE = "en"
 python.exe -m unittest discover -s tests -v
 ```
 
-These tests cover every registered model, content-based MIME detection, arbitrary filenames, reference-file size and count boundaries, exported edit data, stream cleanup, and reference-selection behavior. Replicate SDK upload metadata and data-URI encoding are exercised with the network boundary mocked. GIMP exports are mocked; no paid predictions run. In-GIMP creation, whole-image editing, and selection editing remain manual smoke tests.
+These tests use fake models to cover model discovery, content-based MIME detection, arbitrary filenames, reference-file size and count boundaries, exported edit data, stream cleanup, and reference-selection behavior. OpenRouter request bodies and data-URI encoding are checked with the network mocked. GIMP exports are mocked; no paid requests are sent. In-GIMP creation, whole-image editing, and selection editing remain manual smoke tests.
 
 ## Troubleshooting
 

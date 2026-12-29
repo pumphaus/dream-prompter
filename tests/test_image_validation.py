@@ -1,21 +1,18 @@
-"""Offline input-policy and upload-metadata tests; no image codecs required."""
+"""Offline input-policy and OpenRouter request tests; no codecs required."""
 
 import base64
 import io
+import json
 import mimetypes
 import runpy
 import tempfile
 import unittest
-from email import policy
-from email.parser import BytesParser
+import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
 import gi
-import httpx
-from replicate.client import Client
-from replicate.helpers import encode_json
 
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gimp", "3.0")
@@ -23,7 +20,7 @@ gi.require_version("Gtk", "3.0")
 
 from gi.repository import GdkPixbuf, Gtk, Pango  # noqa: E402
 
-from api import ReplicateAPI  # noqa: E402
+from api import OpenRouterImagesAPI  # noqa: E402
 from dialog_events import DreamPrompterEventHandler  # noqa: E402
 from dialog_gtk import DreamPrompterUI  # noqa: E402
 from image_validation import (  # noqa: E402
@@ -33,32 +30,123 @@ from image_validation import (  # noqa: E402
     validate_image,
     validate_request,
 )
-from models import BaseModel  # noqa: E402
+from models import (  # noqa: E402
+    BaseModel,
+    ModelCapability,
+    OutputFormat,
+    ParameterDefinition,
+    ParameterType,
+)
+from models.discovery import (  # noqa: E402
+    DEFAULT_MAX_REFERENCE_IMAGES,
+    MAX_INPUT_REFERENCES,
+    DiscoveredModel,
+    build_model_from_record,
+    discover_and_register,
+)
 from models.factory import get_all_models  # noqa: E402
 
-# Generation references, additional edit references, reference MiB, input field.
+
+def make_record(model_id, limit=None, inputs=("text", "image"), **parameters):
+    """Build a record shaped like one entry of GET /images/models."""
+    if limit is not None:
+        parameters["input_references"] = {
+            "type": "range",
+            "min": 0,
+            "max": limit,
+        }
+    return {
+        "id": model_id,
+        "name": model_id,
+        "architecture": {
+            "input_modalities": list(inputs),
+            "output_modalities": ["image"],
+        },
+        "supported_parameters": parameters,
+    }
+
+
+class CustomModel(DiscoveredModel):
+    """A model whose policy differs from what discovery currently produces."""
+
+    max_file_size_mb = 7
+    supported_mime_types = ["image/gif", "image/png", "image/jpeg"]
+
+    def __init__(self, model_id, capabilities, parameters=(), limit=10):
+        super().__init__(
+            model_id, model_id, "", capabilities, list(parameters), limit
+        )
+
+
+class EditOnlyModel(CustomModel):
+    """Rejects generation but accepts additional edit references."""
+
+    max_reference_images_edit = 9
+
+
+class TransparentModel(CustomModel):
+    """Requires PNG output while transparency is enabled."""
+
+    transparent_output_format = OutputFormat.PNG
+
+
+MODELS = {
+    model.name: model
+    for model in (
+        build_model_from_record(make_record("test/standard", 10), []),
+        build_model_from_record(make_record("test/single", 1), []),
+        build_model_from_record(
+            make_record("test/text-only", inputs=["text"]), []
+        ),
+        CustomModel("test/gif", ModelCapability.BOTH),
+        EditOnlyModel("test/edit-only", ModelCapability.EDIT, limit=0),
+        TransparentModel(
+            "test/transparent",
+            ModelCapability.BOTH,
+            [
+                ParameterDefinition(
+                    "output_format",
+                    ParameterType.CHOICE,
+                    "jpg",
+                    choices=["jpg", "png"],
+                ),
+                ParameterDefinition(
+                    "transparent_background", ParameterType.BOOLEAN, False
+                ),
+            ],
+        ),
+    )
+}
+
+# Generation references, additional edit references, reference MiB.
 EXPECTED = {
-    "black-forest-labs/flux-2-pro": (8, 7, 10, "input_images"),
-    "openai/gpt-image-1.5": (10, 0, 10, "input_images"),
-    "openai/gpt-image-2": (10, 0, 10, "input_images"),
-    "openai/gpt-image-2.5-sunburst": (10, 9, 10, "input_images"),
-    "xai/grok-imagine-image-2": (1, 0, 10, "image"),
-    "google/imagen-4": (0, 0, 0, None),
-    "google/nano-banana": (10, 9, 7, "image_input"),
-    "google/nano-banana-2": (14, 13, 10, "image_input"),
-    "google/nano-banana-3": (14, 13, 10, "image_input"),
-    "google/nano-banana-pro": (14, 13, 10, "image_input"),
-    "qwen/qwen-image-2-pro": (1, 0, 10, "image"),
-    "qwen/qwen-image-edit-2511": (0, 9, 10, "image"),
-    "bytedance/seedream-5-pro": (10, 9, 10, "image_input"),
-    "stability-ai/stable-diffusion-3.5-large-turbo": (1, 0, 10, "image"),
+    "test/standard": (10, 9, 10),
+    "test/single": (1, 0, 10),
+    "test/text-only": (0, 0, 10),
+    "test/gif": (10, 9, 7),
+    "test/edit-only": (0, 9, 7),
+    "test/transparent": (10, 9, 7),
 }
 
 
-class ValidationTests(unittest.TestCase):
+class OfflineTestCase(unittest.TestCase):
+    """Replace the registry and block the network for every test."""
+
+    def setUp(self):
+        registry = patch.dict("models._model_registry", MODELS, clear=True)
+        registry.start()
+        self.addCleanup(registry.stop)
+        network = patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("Tests must not access the network"),
+        )
+        self.urlopen = network.start()
+        self.addCleanup(network.stop)
+
+
+class ValidationTests(OfflineTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.models = get_all_models()
         cls.png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
             "/x8AAwMCAO+aPd8AAAAASUVORK5CYII="
@@ -94,19 +182,44 @@ class ValidationTests(unittest.TestCase):
         }
 
     def setUp(self):
+        super().setUp()
+        self.models = get_all_models()
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "reference.png"
         self.path.write_bytes(self.png)
-        self.model = self.models["google/nano-banana"]
+        self.model = self.models["test/standard"]
 
     def make_api(self, model) -> Any:
-        api = ReplicateAPI.__new__(ReplicateAPI)
-        api.model = model
-        api.client = Mock()
-        api._execute_api_call = Mock(return_value=[b"output"])
-        api._process_response = Mock(return_value=([Mock()], None))
+        """Return a client whose network calls succeed with one image."""
+        api: Any = OpenRouterImagesAPI("offline-test", model.name)
+        api._bytes_to_pixbuf = Mock(return_value=Mock())
+        body = json.dumps(
+            {"data": [{"b64_json": base64.b64encode(b"output").decode()}]}
+        ).encode()
+        response = Mock(headers={"Content-Type": "application/json"})
+        response.read.return_value = body
+        self.urlopen.reset_mock(side_effect=True)
+        self.urlopen.return_value.__enter__ = Mock(return_value=response)
+        self.urlopen.return_value.__exit__ = Mock(return_value=False)
         return api
+
+    def sent_payload(self) -> dict[str, Any]:
+        """Decode the body of the only request sent."""
+        self.urlopen.assert_called_once()
+        return json.loads(self.urlopen.call_args.args[0].data)
+
+    def sent_images(self) -> list[tuple[str, bytes]]:
+        """Decode (MIME type, bytes) for each image in the only request."""
+        images = []
+        for part in self.sent_payload().get("input_references", []):
+            self.assertEqual(part["type"], "image_url")
+            header, data = part["image_url"]["url"].split(",", 1)
+            self.assertTrue(header.startswith("data:"))
+            self.assertTrue(header.endswith(";base64"))
+            mime = header.removeprefix("data:").removesuffix(";base64")
+            images.append((mime, base64.b64decode(data, validate=True)))
+        return images
 
     def make_references(self, count):
         paths = []
@@ -116,13 +229,13 @@ class ValidationTests(unittest.TestCase):
             data = self.png + f"reference-{index}".encode("ascii")
             path.write_bytes(data)
             paths.append(str(path))
-            expected.append((path.name, data))
+            expected.append(("image/png", data))
         return paths, expected
 
     def test_registry_limits_and_modes(self):
         self.assertEqual(set(self.models), set(EXPECTED))
         for name, model in self.models.items():
-            generation, editing, size, _field = EXPECTED[name]
+            generation, editing, size = EXPECTED[name]
             with self.subTest(model=name):
                 self.assertEqual(model.max_reference_images, generation)
                 self.assertEqual(model.max_reference_images_edit, editing)
@@ -141,8 +254,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_zero_limit_translations_preserve_literal_braces(self):
         for name, mode in (
-            ("google/imagen-4", "generate"),
-            ("xai/grok-imagine-image-2", "edit"),
+            ("test/text-only", "generate"),
+            ("test/single", "edit"),
         ):
             for message in ("Translated {literal} text", "Translated { text"):
                 with self.subTest(model=name, message=message):
@@ -241,7 +354,10 @@ class ValidationTests(unittest.TestCase):
                     )
 
     def test_filenames_do_not_determine_mime_or_change_local_files(self):
-        model = self.models["black-forest-labs/flux-2-pro"]
+        model = CustomModel("test/all-formats", ModelCapability.BOTH)
+        model.supported_mime_types = [
+            "image/" + format_name for format_name in self.formats
+        ]
         for format_name, data in self.formats.items():
             extension = ".jpg" if format_name == "jpeg" else "." + format_name
             for filename in (
@@ -308,89 +424,22 @@ class ValidationTests(unittest.TestCase):
                         mimetypes.guess_type("upload" + extension)[0], mime
                     )
 
-    def test_sdk_uses_detected_mime_for_data_uris_and_uploads(self):
-        model = self.models["black-forest-labs/flux-2-pro"]
-        url = "https://example.invalid/offline-upload"
-        for format_name, data in self.formats.items():
-            mime = "image/" + format_name
-            for strategy in ("base64", "url"):
-                with self.subTest(format=format_name, strategy=strategy):
+    @patch("api.get_model_settings", return_value={})
+    def test_data_uris_use_detected_mime(self, _settings):
+        for model in self.models.values():
+            if not model.max_reference_images:
+                continue
+            for format_name, data in self.formats.items():
+                mime = "image/" + format_name
+                if mime not in model.supported_mime_types:
+                    continue
+                with self.subTest(model=model.name, format=format_name):
+                    # The .png extension is wrong for every other format.
                     self.path.write_bytes(data)
-                    response = {
-                        "id": "offline",
-                        "name": "upload",
-                        "content_type": mime,
-                        "size": len(data),
-                        "etag": "offline",
-                        "checksums": {},
-                        "metadata": {},
-                        "created_at": "2026-10-06T00:00:00Z",
-                        "expires_at": None,
-                        "urls": {"get": url},
-                    }
-                    requests = []
-
-                    def upload(
-                        request,
-                        requests=requests,
-                        response=response,
-                        mime=mime,
-                        data=data,
-                    ):
-                        requests.append(request)
-                        self.assertEqual(request.method, "POST")
-                        self.assertEqual(request.url.path, "/v1/files")
-                        headers = (
-                            "Content-Type: "
-                            + request.headers["Content-Type"]
-                            + "\r\nMIME-Version: 1.0\r\n\r\n"
-                        ).encode("ascii")
-                        message = BytesParser(policy=policy.default).parsebytes(
-                            headers + request.read()
-                        )
-                        parts = list(message.iter_parts())
-                        self.assertEqual(len(parts), 1)
-                        part = parts[0]
-                        self.assertEqual(
-                            part.get_param(
-                                "name", header="content-disposition"
-                            ),
-                            "content",
-                        )
-                        extension = (
-                            ".jpg"
-                            if mime == "image/jpeg"
-                            else "." + mime.split("/")[1]
-                        )
-                        self.assertEqual(
-                            part.get_filename(), "reference" + extension
-                        )
-                        self.assertEqual(part.get_content_type(), mime)
-                        self.assertEqual(part.get_payload(decode=True), data)
-                        return httpx.Response(201, json=response)
-
-                    with (
-                        httpx.MockTransport(upload) as transport,
-                        prepare_reference_image(model, str(self.path)) as image,
-                    ):
-                        client = Client(
-                            api_token="offline-test",
-                            base_url="https://example.invalid",
-                            transport=transport,
-                        )
-                        encoded = encode_json(
-                            {"image": image}, client, strategy
-                        )
-                        if strategy == "base64":
-                            self.assertEqual(
-                                encoded["image"],
-                                f"data:{mime};base64,"
-                                + base64.b64encode(data).decode("ascii"),
-                            )
-                            self.assertEqual(requests, [])
-                        else:
-                            self.assertEqual(encoded["image"], url)
-                            self.assertEqual(len(requests), 1)
+                    api = self.make_api(model)
+                    _result, error = api.generate_image("p", [str(self.path)])
+                    self.assertIsNone(error)
+                    self.assertEqual(self.sent_images(), [(mime, data)])
 
     def test_missing_directory_and_unreadable_paths(self):
         for path in (self.path.parent / "missing.png", self.path.parent):
@@ -415,15 +464,9 @@ class ValidationTests(unittest.TestCase):
         animated = gif[:19] + gif[19:-1] * 2 + gif[-1:]
         path = self.path.with_suffix(".gif")
         path.write_bytes(animated)
-        for name in (
-            "black-forest-labs/flux-2-pro",
-            "qwen/qwen-image-edit-2511",
-        ):
-            with (
-                self.subTest(model=name),
-                prepare_reference_image(self.models[name], str(path)) as image,
-            ):
-                self.assertEqual(image.read(), animated)
+        model = self.models["test/gif"]
+        with prepare_reference_image(model, str(path)) as image:
+            self.assertEqual(image.read(), animated)
 
     @patch("api.get_model_settings", return_value={})
     @patch("api.integrator.export_current_region_to_bytes")
@@ -440,46 +483,21 @@ class ValidationTests(unittest.TestCase):
                         if mode == "edit"
                         else model.max_reference_images
                     )
-                    field = EXPECTED[name][3]
                     references, expected = self.make_references(limit)
                     if mode == "edit":
-                        main = ("image.png", self.png)
-                        if name == "google/nano-banana-3":
-                            expected.append(main)
-                        else:
-                            expected.insert(0, main)
-                    uploads = []
-
-                    def capture(
-                        inputs,
-                        _callback,
-                        field=field,
-                        uploads=uploads,
-                        expected=expected,
-                    ):
-                        files = inputs.get(field, []) if field else []
-                        if not isinstance(files, list):
-                            files = [files]
-                        uploads.extend(files)
-                        self.assertEqual(len(files), len(expected))
-                        for image in files:
-                            self.assertEqual(image.tell(), 0)
-                        self.assertEqual(
-                            [(image.name, image.read()) for image in files],
-                            expected,
-                        )
-                        return [b"output"]
-
-                    api._execute_api_call.side_effect = capture
-                    if mode == "edit":
+                        expected.insert(0, ("image/png", self.png))
                         _result, error = api.edit_image(
-                            Mock(), "edit", references
+                            Mock(), "prompt", references
                         )
                     else:
-                        _result, error = api.generate_image("new", references)
+                        _result, error = api.generate_image(
+                            "prompt", references
+                        )
                     self.assertIsNone(error)
-                    api._execute_api_call.assert_called_once()
-                    self.assertTrue(all(image.closed for image in uploads))
+                    payload = self.sent_payload()
+                    self.assertEqual(payload["model"], name)
+                    self.assertEqual(payload["prompt"], "prompt")
+                    self.assertEqual(self.sent_images(), expected)
 
     @patch("api.get_model_settings", return_value={})
     @patch("api.integrator.export_current_region_to_bytes")
@@ -494,8 +512,7 @@ class ValidationTests(unittest.TestCase):
                     references, expected = self.make_references(3)
                     original_paths = references.copy()
                     if mode == "edit":
-                        expected.insert(0, ("image.png", self.png))
-                    uploaded = []
+                        expected.insert(0, ("image/png", self.png))
 
                     def check_count(
                         model,
@@ -520,14 +537,6 @@ class ValidationTests(unittest.TestCase):
                             references.pop(0)
                         return snapshot
 
-                    def capture(inputs, _callback, uploaded=uploaded):
-                        uploaded.extend(
-                            (image.name, image.read())
-                            for image in inputs["image_input"]
-                        )
-                        return [b"output"]
-
-                    api._execute_api_call.side_effect = capture
                     with (
                         patch("api.validate_request", side_effect=check_count),
                         patch(
@@ -548,12 +557,11 @@ class ValidationTests(unittest.TestCase):
                         [args[0][1] for args in preparation.call_args_list],
                         original_paths,
                     )
-                    self.assertEqual(uploaded, expected)
-                    api._execute_api_call.assert_called_once()
+                    self.assertEqual(self.sent_images(), expected)
 
     @patch("api.get_model_settings", return_value={})
     @patch("api.integrator.export_current_region_to_bytes")
-    def test_invalid_requests_never_reach_replicate(self, export, _settings):
+    def test_invalid_requests_never_reach_openrouter(self, export, _settings):
         export.return_value = self.png
         for name, model in self.models.items():
             for mode in ("generate", "edit"):
@@ -577,7 +585,7 @@ class ValidationTests(unittest.TestCase):
                         self.assertIsNone(result)
                         self.assertTrue(error)
                         self.assertNotIn("Unexpected error", error)
-                        api._execute_api_call.assert_not_called()
+                        self.urlopen.assert_not_called()
 
     @patch("api.get_model_settings", return_value={})
     @patch("api.integrator.export_current_region_to_bytes")
@@ -590,7 +598,6 @@ class ValidationTests(unittest.TestCase):
         for name, model in self.models.items():
             if not model.supports_editing():
                 continue
-            api = self.make_api(model)
             over_limit = model.max_file_size_mb * 1024 * 1024 + 1
             for data, valid in (
                 (self.png, True),
@@ -599,91 +606,112 @@ class ValidationTests(unittest.TestCase):
             ):
                 with self.subTest(model=name, size=len(data)):
                     export.return_value = data
-                    api._execute_api_call.reset_mock()
+                    api = self.make_api(model)
                     _result, error = api.edit_image(canvas, "edit selection")
                     export.assert_called_with(canvas)
                     self.assertEqual(error is None, valid)
                     if valid:
-                        api._execute_api_call.assert_called_once()
+                        self.assertEqual(
+                            self.sent_images(), [("image/png", data)]
+                        )
                     else:
                         self.assertIn("unsupported file format", error)
-                        api._execute_api_call.assert_not_called()
+                        self.urlopen.assert_not_called()
         canvas.get_width.assert_not_called()
         canvas.get_height.assert_not_called()
 
     @patch("api.get_model_settings", return_value={})
     @patch("api.integrator.export_current_region_to_bytes")
-    def test_cancellation_and_api_failure_close_snapshots(
-        self, export, _settings
-    ):
+    def test_cancellation_at_every_progress_step(self, export, _settings):
         export.return_value = self.png
         for mode in ("generate", "edit"):
-            for cancel in (True, False):
-                with self.subTest(mode=mode, cancel=cancel):
-                    api = self.make_api(self.model)
-                    snapshot = prepare_reference_image(
-                        self.model, str(self.path)
+            for step in range(10):
+                api = self.make_api(self.model)
+                callback = Mock(side_effect=[True] * step + [False])
+                references = [str(self.path)]
+                if mode == "edit":
+                    result, error = api.edit_image(
+                        Mock(), "edit", references, callback
                     )
-                    callback = (
-                        Mock(side_effect=[True, False])
-                        if mode == "edit"
-                        else Mock(return_value=False)
+                else:
+                    result, error = api.generate_image(
+                        "new", references, callback
                     )
-                    api._execute_api_call.side_effect = RuntimeError(
-                        "API failed"
-                    )
-                    main_images = []
-                    bytes_io = io.BytesIO
-
-                    def create_main(
-                        data, main_images=main_images, bytes_io=bytes_io
-                    ):
-                        main = bytes_io(data)
-                        main_images.append(main)
-                        return main
-
-                    with (
-                        patch(
-                            "api.prepare_reference_image", return_value=snapshot
-                        ),
-                        patch("api.io.BytesIO", side_effect=create_main),
-                    ):
-                        if mode == "edit":
-                            _result, error = api.edit_image(
-                                Mock(),
-                                "edit",
-                                [str(self.path)],
-                                callback if cancel else None,
-                            )
-                        else:
-                            _result, error = api.generate_image(
-                                "new",
-                                [str(self.path)],
-                                callback if cancel else None,
-                            )
-                    self.assertTrue(snapshot.closed)
-                    self.assertEqual(len(main_images), int(mode == "edit"))
-                    self.assertTrue(all(main.closed for main in main_images))
-                    self.assertTrue(error)
-                    if cancel:
-                        self.assertEqual(error, "Operation cancelled")
-                        api._execute_api_call.assert_not_called()
+                if error is None:
+                    # Only the final "complete" update cannot cancel.
+                    self.assertEqual(callback.call_args.args[1], 1.0)
+                    self.assertGreater(step, 0)
+                    break
+                with self.subTest(mode=mode, step=step):
+                    self.assertIsNone(result)
+                    self.assertEqual(error, "Operation cancelled")
+                    # Requests are only sent once uploads are confirmed.
+                    if callback.call_args.args[1] < 0.9:
+                        self.urlopen.assert_not_called()
                     else:
-                        api._execute_api_call.assert_called_once()
+                        self.urlopen.assert_called_once()
+            else:
+                self.fail("The operation never completed")
 
-    def test_snapshots_close_when_later_reference_fails(self):
+    @patch("api.get_model_settings", return_value={})
+    @patch("api.integrator.export_current_region_to_bytes")
+    def test_api_failures_are_reported(self, export, _settings):
+        export.return_value = self.png
+        for mode in ("generate", "edit"):
+            for failure, message in (
+                (
+                    urllib.error.HTTPError(
+                        "https://example.invalid",
+                        400,
+                        "Bad Request",
+                        Mock(),
+                        io.BytesIO(b'{"error": {"message": "bad input"}}'),
+                    ),
+                    "OpenRouter API error: bad input",
+                ),
+                (
+                    urllib.error.HTTPError(
+                        "https://example.invalid",
+                        502,
+                        "Bad Gateway",
+                        Mock(),
+                        io.BytesIO(b"<html>"),
+                    ),
+                    "OpenRouter API error: HTTP error 502",
+                ),
+                (urllib.error.URLError("offline"), "Network error: offline"),
+                (RuntimeError("API failed"), "Unexpected error: API failed"),
+            ):
+                with self.subTest(mode=mode, message=message):
+                    api = self.make_api(self.model)
+                    self.urlopen.side_effect = failure
+                    if mode == "edit":
+                        result, error = api.edit_image(Mock(), "edit")
+                    else:
+                        result, error = api.generate_image("new")
+                    self.assertIsNone(result)
+                    self.assertEqual(error, message)
+
+    def test_snapshots_close_after_encoding_or_failure(self):
         api = self.make_api(self.model)
-        snapshot = io.BytesIO(self.png)
-        with (
-            patch(
-                "api.prepare_reference_image",
-                side_effect=[snapshot, InputValidationError("bad reference")],
-            ),
-            self.assertRaises(InputValidationError),
-            api._prepare_reference_images(["first.png", "bad.png"]),
-        ):
-            self.fail("Invalid references must not yield")
-        self.assertTrue(snapshot.closed)
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                first, second = io.BytesIO(self.png), io.BytesIO(self.png)
+                error = InputValidationError("bad reference")
+                with patch(
+                    "api.prepare_reference_image",
+                    side_effect=[first, error if fails else second],
+                ):
+                    if fails:
+                        with self.assertRaises(InputValidationError):
+                            api._prepare_reference_parts(["1.png", "2.png"])
+                    else:
+                        parts = api._prepare_reference_parts(
+                            ["1.png", "2.png"]
+                        )
+                        self.assertEqual(len(parts), 2)
+                        self.assertTrue(second.closed)
+                self.assertTrue(first.closed)
 
     @patch("api.get_model_settings", return_value={})
     def test_generation_without_references(self, _settings):
@@ -693,84 +721,7 @@ class ValidationTests(unittest.TestCase):
                     api = self.make_api(model)
                     _result, error = api.generate_image("text only")
                     self.assertIsNone(error)
-                    api._execute_api_call.assert_called_once()
-
-    def test_nano_banana_3_generation_defaults_and_aspect_ratio(self):
-        model = self.models["google/nano-banana-3"]
-        self.assertEqual(
-            model.build_generation_input("poster"),
-            {
-                "prompt": "poster",
-                "image_input": [],
-                "resolution": "1K",
-                "aspect_ratio": "1:1",
-                "output_format": "jpg",
-                "transparent_background": False,
-                "thinking_level": "medium",
-            },
-        )
-        images = [Mock(), Mock()]
-        matched = model.build_generation_input("poster", images)
-        self.assertEqual(matched["aspect_ratio"], "match_input_image")
-        self.assertEqual(matched["image_input"], images)
-        for refs in (None, images):
-            with self.subTest(with_references=bool(refs)):
-                fixed = model.build_generation_input(
-                    "poster", refs, aspect_ratio="21:9"
-                )
-                self.assertEqual(fixed["aspect_ratio"], "21:9")
-
-    def test_nano_banana_3_edits_match_export_and_keep_reference_order(self):
-        model = self.models["google/nano-banana-3"]
-        first, second = Mock(), Mock()
-        refs = [first, second]
-        for images in (None, refs):
-            with self.subTest(with_references=bool(images)):
-                payload = model.build_edit_input(
-                    "cutout",
-                    self.png,
-                    images,
-                    user_settings={"aspect_ratio": "3:2"},
-                    aspect_ratio="4:5",
-                )
-                self.assertEqual(payload["aspect_ratio"], "match_input_image")
-                inputs = payload["image_input"]
-                self.assertEqual(inputs[:-1], images or [])
-                with inputs[-1] as export:
-                    self.assertEqual(export.name, "image.png")
-                    self.assertEqual(export.read(), self.png)
-        self.assertEqual(refs, [first, second])
-
-    def test_nano_banana_3_settings_and_transparency_in_both_modes(self):
-        model = self.models["google/nano-banana-3"]
-        settings = {
-            "resolution": "8K",
-            "output_format": "jpg",
-            "transparent_background": True,
-            "thinking_level": "minimal",
-        }
-        for build, args in (
-            (model.build_generation_input, ("poster",)),
-            (model.build_edit_input, ("cutout", Mock())),
-        ):
-            with self.subTest(builder=build.__name__):
-                transparent = build(*args, user_settings=settings)
-                self.assertTrue(transparent["transparent_background"])
-                self.assertEqual(transparent["output_format"], "png")
-                self.assertEqual(transparent["thinking_level"], "minimal")
-                self.assertEqual(transparent["resolution"], "8K")
-                opaque = build(
-                    *args,
-                    user_settings=settings,
-                    transparent_background=False,
-                    thinking_level="high",
-                    google_search=True,
-                )
-                self.assertEqual(opaque["output_format"], "jpg")
-                self.assertEqual(opaque["thinking_level"], "high")
-                self.assertNotIn("google_search", opaque)
-                self.assertTrue(settings["transparent_background"])
-                self.assertEqual(settings["output_format"], "jpg")
+                    self.assertNotIn("input_references", self.sent_payload())
 
     def test_default_edit_count_reserves_main_image(self):
         model_type = type(self.model)
@@ -793,15 +744,99 @@ class ValidationTests(unittest.TestCase):
                 )
 
 
-class DialogValidationTests(unittest.TestCase):
+class DiscoveryTests(OfflineTestCase):
+    def build(self, record, endpoints=()) -> DiscoveredModel:
+        model = build_model_from_record(record, list(endpoints))
+        assert model is not None
+        return model
+
+    def test_reference_limit_comes_from_strictest_endpoint(self):
+        def endpoint(limit):
+            return make_record("endpoint", limit)
+
+        for limit, endpoints, expected in (
+            (3, [], 3),
+            (14, [endpoint(14), endpoint(5)], 5),
+            (3, [endpoint(None)], 3),
+            (None, [], DEFAULT_MAX_REFERENCE_IMAGES),
+            (0, [], 0),
+            (20, [], MAX_INPUT_REFERENCES),
+        ):
+            with self.subTest(limit=limit, expected=expected):
+                model = self.build(make_record("test/m", limit), endpoints)
+                self.assertEqual(model.max_reference_images, expected)
+                self.assertEqual(
+                    model.max_reference_images_edit, max(0, expected - 1)
+                )
+
+    def test_text_only_models_accept_no_images(self):
+        # A published limit must not override missing image input support.
+        for limit in (None, 10):
+            with self.subTest(limit=limit):
+                model = self.build(make_record("test/m", limit, ["text"]))
+                self.assertTrue(model.supports_generation())
+                self.assertFalse(model.supports_editing())
+                self.assertEqual(model.max_reference_images, 0)
+                self.assertEqual(model.max_reference_images_edit, 0)
+
+    def test_records_without_image_output_are_ignored(self):
+        record = make_record("test/m")
+        record["architecture"]["output_modalities"] = ["text"]
+        self.assertIsNone(build_model_from_record(record, []))
+        self.assertIsNone(build_model_from_record({}, []))
+
+    def test_parameters_are_supported_by_every_endpoint(self):
+        ratio = {"type": "enum", "values": ["1:1", "16:9"]}
+        count = {"type": "range", "min": 1, "max": 4}
+        model = self.build(
+            make_record("test/m", aspect_ratio=ratio, n=count, unknown=count),
+            [
+                make_record("a", 4, aspect_ratio=ratio, n=count),
+                make_record("b", 4, n=count),
+            ],
+        )
+        (parameter,) = model.get_parameter_definitions()
+        self.assertEqual(parameter.name, "n")
+        self.assertEqual(parameter.param_type, ParameterType.INTEGER)
+        self.assertEqual((parameter.min_value, parameter.max_value), (1, 4))
+
+        model = self.build(
+            make_record("test/m", 4, aspect_ratio=ratio, unknown=count)
+        )
+        (parameter,) = model.get_parameter_definitions()
+        self.assertEqual(parameter.param_type, ParameterType.CHOICE)
+        self.assertEqual(parameter.choices, ["1:1", "16:9"])
+
+    def test_discovery_registers_models_and_survives_failures(self):
+        record = make_record("vendor/new", 14)
+        with patch(
+            "models.discovery._request_json",
+            side_effect=[
+                {"data": [record]},
+                {"endpoints": [make_record("endpoint", 6)]},
+            ],
+        ):
+            self.assertEqual(discover_and_register("offline-test"), 1)
+        model = get_all_models()["vendor/new"]
+        self.assertEqual(model.max_reference_images, 6)
+
+        before = get_all_models()
+        self.urlopen.side_effect = urllib.error.URLError("offline")
+        self.assertEqual(discover_and_register("offline-test"), 0)
+        self.assertEqual(discover_and_register(" "), 0)
+        self.assertEqual(get_all_models(), before)
+
+
+class DialogValidationTests(OfflineTestCase):
     def setUp(self):
+        super().setUp()
         settings_patcher = patch("dialog_events.store_settings")
         self.store_settings = settings_patcher.start()
         self.addCleanup(settings_patcher.stop)
         self.handler: Any = DreamPrompterEventHandler.__new__(
             DreamPrompterEventHandler
         )
-        self.handler.model = get_all_models()["google/nano-banana"]
+        self.handler.model = get_all_models()["test/standard"]
         self.handler.ui = Mock()
         self.handler.ui.selected_files = [f"{i}.png" for i in range(10)]
         self.handler.dialog = Mock()
@@ -815,10 +850,25 @@ class DialogValidationTests(unittest.TestCase):
         self.handler.on_mode_changed(Mock())
         self.assertEqual(self.handler.ui.selected_files, files)
         self.handler.on_model_changed(
-            Mock(get_active_id=Mock(return_value="google/imagen-4"))
+            Mock(get_active_id=Mock(return_value="test/text-only"))
         )
         self.assertEqual(self.handler.ui.selected_files, files)
         self.handler.ui.update_files_display.assert_called()
+
+    def test_events_before_discovery_are_safe(self):
+        self.handler.model = None
+        for mode in ("generate", "edit"):
+            with self.subTest(mode=mode):
+                self.handler.dialog.get_current_mode.return_value = mode
+                self.handler.show_error.reset_mock()
+                self.handler.on_mode_changed(Mock())
+                self.handler.update_ui_limits()
+                self.handler.on_generate(Mock())
+                self.handler.show_error.assert_called_once()
+                message = self.handler.show_error.call_args.args[0]
+                self.assertIn("No models available", message)
+        self.assertEqual(self.handler.threads.mock_calls, [])
+        self.store_settings.assert_not_called()
 
     def test_excess_references_block_submission(self):
         self.handler.on_generate(Mock())
@@ -893,22 +943,21 @@ class DialogValidationTests(unittest.TestCase):
 
     def test_translated_choice_labels_keep_api_ids(self):
         ui = DreamPrompterUI()
-        model = get_all_models()["google/nano-banana-3"]
-        with patch("models.nano_banana_3._", side_effect=lambda s: "T-" + s):
-            params = {p.name: p for p in model.get_parameter_definitions()}
-        for name, value, label in (
-            ("thinking_level", "medium", "T-Medium"),
-            ("aspect_ratio", "match_input_image", "T-Match last reference"),
-            ("aspect_ratio", "16:9", "16:9"),
-            ("resolution", "8K", "8K"),
-        ):
+        parameter = ParameterDefinition(
+            "quality",
+            ParameterType.CHOICE,
+            "medium",
+            choices=["medium", "high"],
+            choice_labels={"medium": "T-Medium"},
+        )
+        for value, label in (("medium", "T-Medium"), ("high", "high")):
             with (
-                self.subTest(name=name, value=value),
+                self.subTest(value=value),
                 patch("dialog_gtk.Gtk.Box"),
                 patch("dialog_gtk.Gtk.Label"),
                 patch("dialog_gtk.Gtk.ComboBoxText") as combo,
             ):
-                ui._create_parameter_widget(params[name], value)
+                ui._create_parameter_widget(parameter, value)
                 combo.return_value.append.assert_any_call(value, label)
                 combo.return_value.set_active_id.assert_called_once_with(value)
 
@@ -917,7 +966,7 @@ class DialogValidationTests(unittest.TestCase):
         if not Gtk.init_check()[0]:
             self.skipTest("GTK display required for dropdown signals")
 
-        model = get_all_models()["google/nano-banana-3"]
+        model = get_all_models()["test/transparent"]
         ui = DreamPrompterUI()
         ui.model_settings_section = Gtk.Box()
         ui.model_dropdown = Mock(get_active_id=Mock(return_value=model.name))
@@ -1003,15 +1052,9 @@ class DialogValidationTests(unittest.TestCase):
     def test_zero_references_have_mode_specific_errors_and_help(self):
         edit_message = "This model accepts no additional images in edit mode."
         for name, mode, error_message in (
-            ("xai/grok-imagine-image-2", "edit", edit_message),
-            ("qwen/qwen-image-2-pro", "edit", edit_message),
+            ("test/single", "edit", edit_message),
             (
-                "stability-ai/stable-diffusion-3.5-large-turbo",
-                "edit",
-                edit_message,
-            ),
-            (
-                "google/imagen-4",
+                "test/text-only",
                 "generate",
                 "This model does not support reference images",
             ),
@@ -1069,11 +1112,11 @@ class DialogValidationTests(unittest.TestCase):
             patch("dialog_gtk.os.path.getsize", return_value=8 * 1024 * 1024),
             patch.object(ui, "get_selected_model") as selected,
         ):
-            selected.return_value = "google/nano-banana"
+            selected.return_value = "test/gif"
             self.assertIn(
                 "Max Size Exceeded", ui._get_display_filename("a.png")
             )
-            selected.return_value = "google/nano-banana-pro"
+            selected.return_value = "test/standard"
             self.assertNotIn(
                 "Max Size Exceeded", ui._get_display_filename("a.png")
             )
