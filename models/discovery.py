@@ -1,10 +1,11 @@
 """
 OpenRouter model auto-discovery for Dream Prompter.
 
-Queries the dedicated Image Models API (GET /images/models) and, for each
-model, its per-endpoint records (GET /images/models/{id}/endpoints), then
-builds :class:`~models.BaseModel` instances dynamically and registers them in
-the global model registry.
+Queries the dedicated Image Models API (GET /images/models), builds
+:class:`~models.BaseModel` instances dynamically and registers them in the
+global model registry. That single request is enough to list every model. The
+per-endpoint records (GET /images/models/{id}/endpoints) only refine a model's
+settings and limits, so they are loaded once a model is actually selected.
 
 Discovery is best-effort: any failure (bad/absent API key, network error)
 leaves the static registry untouched so the plugin still ships with its
@@ -13,8 +14,9 @@ hand-written model definitions as a fallback.
 
 from __future__ import annotations
 
+import http.client
 import json
-import urllib.error
+import threading
 import urllib.request
 from typing import Any
 
@@ -26,6 +28,7 @@ from . import (
     OutputFormat,
     ParameterDefinition,
     ParameterType,
+    get_model,
     register_model,
 )
 
@@ -34,6 +37,8 @@ API_BASE_URL = "https://openrouter.ai/api/v1"
 IMAGE_MODELS_PATH = "/images/models"
 REQUEST_TIMEOUT_SECONDS = 15
 DISCOVERY_TIMEOUT_SECONDS = 15
+# Details are optional and generation waits for them, so give up sooner.
+DETAILS_TIMEOUT_SECONDS = 5
 
 # Most input images api.py sends in one request, including the edited image.
 MAX_INPUT_REFERENCES = 16
@@ -95,7 +100,9 @@ _SUPPORTED_FORMAT_ENUMS = {
 }
 
 
-def _request_json(url: str, api_key: str) -> dict[str, Any] | None:
+def _request_json(
+    url: str, api_key: str, timeout: int = DISCOVERY_TIMEOUT_SECONDS
+) -> dict[str, Any] | None:
     """Authenticated GET returning parsed JSON (or None on error)."""
     request = urllib.request.Request(
         url,
@@ -106,11 +113,9 @@ def _request_json(url: str, api_key: str) -> dict[str, Any] | None:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(
-            request, timeout=DISCOVERY_TIMEOUT_SECONDS
-        ) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8", "replace"))
-    except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         print(f"Dream Prompter discovery request failed for {url}: {e}")
         return None
 
@@ -137,7 +142,7 @@ class Discoverer:
         url = (
             f"{self.base_url}{IMAGE_MODELS_PATH}/{model_id}/endpoints"
         )
-        data = _request_json(url, self.api_key)
+        data = _request_json(url, self.api_key, DETAILS_TIMEOUT_SECONDS)
         if not data:
             return []
         endpoints = data.get("endpoints") or []
@@ -328,6 +333,7 @@ class DiscoveredModel(BaseModel):
         capabilities: ModelCapability,
         parameter_definitions: list[ParameterDefinition],
         max_reference_images: int = DEFAULT_MAX_REFERENCE_IMAGES,
+        record: dict[str, Any] | None = None,
     ) -> None:
         self._id = model_id
         self._name = name or model_id
@@ -335,6 +341,9 @@ class DiscoveredModel(BaseModel):
         self._capabilities = capabilities
         self._parameter_definitions = parameter_definitions
         self._max_reference_images = max_reference_images
+        # Kept until the endpoint records have been applied.
+        self._record = record
+        self._details_lock = threading.Lock()
 
     @property
     def capabilities(self) -> ModelCapability:
@@ -368,28 +377,50 @@ class DiscoveredModel(BaseModel):
     def supported_mime_types(self) -> list[str]:
         return ["image/png", "image/jpeg", "image/webp"]
 
+    @property
+    def needs_details(self) -> bool:
+        """Whether the per-endpoint records have not been applied yet."""
+        return self._record is not None
+
     def get_parameter_definitions(self) -> list[ParameterDefinition]:
         return list(self._parameter_definitions)
 
+    def load_details(self, discoverer: Discoverer) -> bool:
+        """
+        Refine settings and limits using this model's endpoint records.
 
-def build_model_from_record(
+        Blocks on the network. Concurrent callers share one request. When it
+        fails, the model keeps working from its list record and the next call
+        tries again.
+
+        Returns:
+            True if the settings or the reference limit changed.
+        """
+        with self._details_lock:
+            if self._record is None:
+                return False
+            endpoints = discoverer.list_endpoints(self._id)
+            if not endpoints:
+                return False
+
+            parameters = _build_parameters(self._record, endpoints)
+            limit = _derive_max_reference_images(
+                self._record, endpoints, self._capabilities
+            )
+            changed = limit != self._max_reference_images or [
+                vars(p) for p in parameters
+            ] != [vars(p) for p in self._parameter_definitions]
+            self._parameter_definitions = parameters
+            self._max_reference_images = limit
+            self._record = None
+            return changed
+
+
+def _build_parameters(
     model_data: dict[str, Any],
     endpoints: list[dict[str, Any]],
-) -> DiscoveredModel | None:
-    """
-    Build a DiscoveredModel from one discovery record + its endpoints.
-
-    Returns None if the model cannot produce images (mismatched modalities).
-    """
-    model_id = model_data.get("id")
-    if not model_id or not isinstance(model_id, str):
-        return None
-
-    architecture = model_data.get("architecture") or {}
-    outputs = architecture.get("output_modalities") or []
-    if "image" not in outputs:
-        return None
-
+) -> list[ParameterDefinition]:
+    """Build the user-tunable parameters for a model."""
     # Definitive per-endpoint parameter support: the intersection across all
     # endpoints, since OpenRouter may route among any of a model's providers.
     # Only fall back to the model-level union when no endpoint records are
@@ -413,6 +444,29 @@ def build_model_from_record(
         param = _descriptor_to_parameter(key, descriptor, request_name)
         if param is not None:
             parameters.append(param)
+    return parameters
+
+
+def build_model_from_record(
+    model_data: dict[str, Any],
+    endpoints: list[dict[str, Any]],
+) -> DiscoveredModel | None:
+    """
+    Build a DiscoveredModel from one discovery record + its endpoints.
+
+    Without endpoints the model relies on its list record until
+    :meth:`DiscoveredModel.load_details` is called.
+
+    Returns None if the model cannot produce images (mismatched modalities).
+    """
+    model_id = model_data.get("id")
+    if not model_id or not isinstance(model_id, str):
+        return None
+
+    architecture = model_data.get("architecture") or {}
+    outputs = architecture.get("output_modalities") or []
+    if "image" not in outputs:
+        return None
 
     capabilities = _derive_capabilities(architecture)
 
@@ -421,10 +475,11 @@ def build_model_from_record(
         name=model_data.get("name") or model_id,
         description=model_data.get("description") or "",
         capabilities=capabilities,
-        parameter_definitions=parameters,
+        parameter_definitions=_build_parameters(model_data, endpoints),
         max_reference_images=_derive_max_reference_images(
             model_data, endpoints, capabilities
         ),
+        record=None if endpoints else model_data,
     )
 
 
@@ -448,11 +503,7 @@ def discover_and_register(
 
         registered = 0
         for model_data in models:
-            model_id = model_data.get("id")
-            if not model_id:
-                continue
-            endpoints = discoverer.list_endpoints(str(model_id))
-            model = build_model_from_record(model_data, endpoints)
+            model = build_model_from_record(model_data, [])
             if model is not None:
                 register_model(model)
                 registered += 1
@@ -461,3 +512,28 @@ def discover_and_register(
     except Exception as e:
         print(f"Dream Prompter model discovery failed: {e}")
         return 0
+
+
+def model_needs_details(model_name: str | None) -> bool:
+    """Whether selecting this model should load its endpoint records."""
+    model = get_model(model_name) if model_name else None
+    return isinstance(model, DiscoveredModel) and model.needs_details
+
+
+def load_model_details(
+    api_key: str, model_name: str | None, base_url: str = API_BASE_URL
+) -> bool:
+    """
+    Load a model's endpoint records if that has not happened yet.
+
+    Best-effort and blocking; call it off the main thread. Returns True if
+    the model's settings or reference limit changed.
+    """
+    model = get_model(model_name) if model_name else None
+    if not isinstance(model, DiscoveredModel) or not model.needs_details:
+        return False
+    try:
+        return model.load_details(Discoverer(api_key, base_url))
+    except Exception as e:
+        print(f"Dream Prompter: loading details for {model_name} failed: {e}")
+        return False

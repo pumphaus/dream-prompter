@@ -13,6 +13,7 @@ import integrator
 from api import OpenRouterImagesAPI
 from dialog_gtk import DreamPrompterUI
 from i18n import _, ngettext
+from models.factory import load_model_details
 
 
 class DreamPrompterThreads:
@@ -187,6 +188,12 @@ class DreamPrompterThreads:
                 )
                 return
 
+            # No-op unless Generate was clicked before the details arrived.
+            load_model_details(api_key, model_name)
+            if self._cancel_requested:
+                GLib.idle_add(self._handle_cancelled)
+                return
+
             api = OpenRouterImagesAPI(api_key, model_name)
 
             def progress_callback(
@@ -246,6 +253,12 @@ class DreamPrompterThreads:
             model_name: Optional model name to use
         """
         try:
+            if self._cancel_requested:
+                GLib.idle_add(self._handle_cancelled)
+                return
+
+            # No-op unless Generate was clicked before the details arrived.
+            load_model_details(api_key, model_name)
             if self._cancel_requested:
                 GLib.idle_add(self._handle_cancelled)
                 return

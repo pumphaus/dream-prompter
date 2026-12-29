@@ -23,6 +23,7 @@ from gi.repository import GdkPixbuf, Gtk, Pango  # noqa: E402
 from api import OpenRouterImagesAPI  # noqa: E402
 from dialog_events import DreamPrompterEventHandler  # noqa: E402
 from dialog_gtk import DreamPrompterUI  # noqa: E402
+from dialog_threads import DreamPrompterThreads  # noqa: E402
 from image_validation import (  # noqa: E402
     InputValidationError,
     detect_image_mime_type,
@@ -44,6 +45,8 @@ from models.discovery import (  # noqa: E402
     DiscoveredModel,
     build_model_from_record,
     discover_and_register,
+    load_model_details,
+    model_needs_details,
 )
 from models.factory import get_all_models  # noqa: E402
 
@@ -91,33 +94,36 @@ class TransparentModel(CustomModel):
     transparent_output_format = OutputFormat.PNG
 
 
-MODELS = {
-    model.name: model
-    for model in (
-        build_model_from_record(make_record("test/standard", 10), []),
-        build_model_from_record(make_record("test/single", 1), []),
-        build_model_from_record(
-            make_record("test/text-only", inputs=["text"]), []
-        ),
-        CustomModel("test/gif", ModelCapability.BOTH),
-        EditOnlyModel("test/edit-only", ModelCapability.EDIT, limit=0),
-        TransparentModel(
-            "test/transparent",
-            ModelCapability.BOTH,
-            [
-                ParameterDefinition(
-                    "output_format",
-                    ParameterType.CHOICE,
-                    "jpg",
-                    choices=["jpg", "png"],
-                ),
-                ParameterDefinition(
-                    "transparent_background", ParameterType.BOOLEAN, False
-                ),
-            ],
-        ),
-    )
-}
+def make_models() -> dict[str, DiscoveredModel]:
+    """Create fresh models, since loading details changes them in place."""
+    return {
+        model.name: model
+        for model in (
+            build_model_from_record(make_record("test/standard", 10), []),
+            build_model_from_record(make_record("test/single", 1), []),
+            build_model_from_record(
+                make_record("test/text-only", inputs=["text"]), []
+            ),
+            CustomModel("test/gif", ModelCapability.BOTH),
+            EditOnlyModel("test/edit-only", ModelCapability.EDIT, limit=0),
+            TransparentModel(
+                "test/transparent",
+                ModelCapability.BOTH,
+                [
+                    ParameterDefinition(
+                        "output_format",
+                        ParameterType.CHOICE,
+                        "jpg",
+                        choices=["jpg", "png"],
+                    ),
+                    ParameterDefinition(
+                        "transparent_background", ParameterType.BOOLEAN, False
+                    ),
+                ],
+            ),
+        )
+    }
+
 
 # Generation references, additional edit references, reference MiB.
 EXPECTED = {
@@ -134,7 +140,9 @@ class OfflineTestCase(unittest.TestCase):
     """Replace the registry and block the network for every test."""
 
     def setUp(self):
-        registry = patch.dict("models._model_registry", MODELS, clear=True)
+        registry = patch.dict(
+            "models._model_registry", make_models(), clear=True
+        )
         registry.start()
         self.addCleanup(registry.stop)
         network = patch(
@@ -852,24 +860,122 @@ class DiscoveryTests(OfflineTestCase):
                 self.assertEqual(sent, expected)
                 self.assertNotIsInstance(sent.get("seed"), bool)
 
-    def test_discovery_registers_models_and_survives_failures(self):
-        record = make_record("vendor/new", 14)
+    def test_discovery_lists_models_with_one_request(self):
+        records = [make_record("vendor/a", 14), make_record("vendor/b", 3)]
         with patch(
-            "models.discovery._request_json",
-            side_effect=[
-                {"data": [record]},
-                {"endpoints": [make_record("endpoint", 6)]},
-            ],
-        ):
-            self.assertEqual(discover_and_register("offline-test"), 1)
-        model = get_all_models()["vendor/new"]
-        self.assertEqual(model.max_reference_images, 6)
+            "models.discovery._request_json", return_value={"data": records}
+        ) as request:
+            self.assertEqual(discover_and_register("offline-test"), 2)
+        request.assert_called_once()
+        self.assertEqual(
+            get_all_models()["vendor/a"].max_reference_images, 14
+        )
+        self.assertTrue(model_needs_details("vendor/a"))
 
         before = get_all_models()
         self.urlopen.side_effect = urllib.error.URLError("offline")
         self.assertEqual(discover_and_register("offline-test"), 0)
         self.assertEqual(discover_and_register(" "), 0)
         self.assertEqual(get_all_models(), before)
+
+    def test_details_refine_a_model_once(self):
+        ratio = {"type": "enum", "values": ["1:1", "16:9"]}
+        count = {"type": "range", "min": 1, "max": 4}
+        for endpoint, changed, limit, names in (
+            (make_record("e", 9, n=count), True, 9, ["n"]),
+            (
+                make_record("e", 5, aspect_ratio=ratio, n=count),
+                True,
+                5,
+                ["aspect_ratio", "n"],
+            ),
+            (
+                make_record("e", 9, aspect_ratio=ratio, n=count),
+                False,
+                9,
+                ["aspect_ratio", "n"],
+            ),
+        ):
+            with self.subTest(limit=limit, names=names):
+                model = self.build(
+                    make_record("test/m", 9, aspect_ratio=ratio, n=count)
+                )
+                register_model(model)
+                with patch(
+                    "models.discovery._request_json",
+                    return_value={"endpoints": [endpoint]},
+                ) as request:
+                    self.assertEqual(
+                        load_model_details("offline-test", "test/m"), changed
+                    )
+                    self.assertFalse(load_model_details("k", "test/m"))
+                request.assert_called_once()
+                self.assertFalse(model_needs_details("test/m"))
+                self.assertEqual(model.max_reference_images, limit)
+                self.assertEqual(
+                    [p.name for p in model.get_parameter_definitions()], names
+                )
+
+    def test_failed_details_keep_the_model_usable_and_retry(self):
+        model = get_all_models()["test/standard"]
+        for failure in (
+            urllib.error.URLError("offline"),
+            TimeoutError("read timed out"),
+            RuntimeError("unexpected"),
+        ):
+            with self.subTest(failure=failure):
+                self.urlopen.side_effect = failure
+                self.assertFalse(load_model_details("k", model.name))
+                self.assertEqual(model.max_reference_images, 10)
+                self.assertTrue(model_needs_details(model.name))
+        self.assertFalse(load_model_details("k", "test/unknown"))
+        self.assertFalse(load_model_details("k", None))
+        self.assertFalse(model_needs_details(None))
+
+    def test_generation_waits_for_details(self):
+        for mode in ("generate", "edit"):
+            for cancelled in (False, True):
+                with self.subTest(mode=mode, cancelled=cancelled):
+                    threads: Any = DreamPrompterThreads(Mock(), Mock(), Mock())
+                    calls = []
+
+                    def details(
+                        *args,
+                        threads=threads,
+                        calls=calls,
+                        cancelled=cancelled,
+                    ):
+                        calls.append(("details", *args))
+                        threads._cancel_requested = cancelled
+
+                    def client(*args, calls=calls):
+                        calls.append(("client", *args))
+                        return Mock(
+                            edit_image=Mock(return_value=(None, "stop")),
+                            generate_image=Mock(return_value=(None, "stop")),
+                        )
+
+                    worker = (
+                        threads._edit_image_worker
+                        if mode == "edit"
+                        else threads._generate_image_worker
+                    )
+                    with (
+                        patch(
+                            "dialog_threads.load_model_details",
+                            side_effect=details,
+                        ),
+                        patch(
+                            "dialog_threads.OpenRouterImagesAPI",
+                            side_effect=client,
+                        ),
+                        patch("dialog_threads.GLib.idle_add"),
+                    ):
+                        worker("key", "prompt", [], "test/standard")
+                    expected = [("details", "key", "test/standard")]
+                    if not cancelled:
+                        expected.append(("client", "key", "test/standard"))
+                    self.assertEqual(calls, expected)
 
 
 class DialogValidationTests(OfflineTestCase):
@@ -889,6 +995,146 @@ class DialogValidationTests(OfflineTestCase):
         self.handler.show_error = Mock()
         self.handler.threads = Mock()
         self.handler.drawable = Mock()
+        self.handler.dialog.get_api_key.return_value = "key"
+        self.handler._discovery_timeout_id = None
+        self.handler._discovery_in_flight = False
+        self.handler._details_pending = set()
+        # Background work only runs when a test calls run_background().
+        self.background: list[Any] = []
+        for target, replacement in (
+            (
+                "dialog_events.threading.Thread",
+                lambda target, **_: Mock(
+                    start=lambda: self.background.append(target)
+                ),
+            ),
+            (
+                "dialog_events.GLib.idle_add",
+                lambda function, *args: function(*args),
+            ),
+        ):
+            patcher = patch(target, side_effect=replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_background(self, index=0):
+        self.background.pop(index)()
+
+    def select(self, name):
+        self.handler.ui.get_selected_model.return_value = name
+        self.handler.on_model_changed(
+            Mock(get_active_id=Mock(return_value=name))
+        )
+
+    def assert_loading(self, loading):
+        self.handler.ui.set_model_loading.assert_called_with(loading)
+
+    def test_selecting_a_model_loads_its_details(self):
+        ui = self.handler.ui
+        for changed in (True, False):
+            with (
+                self.subTest(changed=changed),
+                patch(
+                    "dialog_events.load_model_details", return_value=changed
+                ) as load,
+            ):
+                self.select("test/standard")
+                self.assert_loading(True)
+                # Selecting it again must not start a second request.
+                self.select("test/standard")
+                self.assertEqual(len(self.background), 1)
+                ui.update_model_settings_ui.reset_mock()
+                self.run_background()
+                load.assert_called_once_with("key", "test/standard")
+                self.assertEqual(
+                    ui.update_model_settings_ui.called, changed
+                )
+                self.assert_loading(False)
+
+        with patch("dialog_events.model_needs_details", return_value=False):
+            self.select("test/standard")
+        self.assertEqual(self.background, [])
+        self.assert_loading(False)
+
+    def test_late_details_do_not_affect_another_model(self):
+        ui = self.handler.ui
+        with patch("dialog_events.load_model_details", return_value=True):
+            self.select("test/standard")
+            self.select("test/single")
+            ui.update_model_settings_ui.reset_mock()
+            self.run_background(0)
+            ui.update_model_settings_ui.assert_not_called()
+            self.assertEqual(self.handler.model.name, "test/single")
+            # The selected model is still loading.
+            self.assert_loading(True)
+            self.run_background(0)
+            ui.update_model_settings_ui.assert_called_once_with(
+                self.handler.model
+            )
+            self.assert_loading(False)
+
+    def test_discovery_shows_progress_and_result(self):
+        ui = self.handler.ui
+        ui.get_selected_model.return_value = None
+        for registered in (2, 0):
+            with (
+                self.subTest(registered=registered),
+                patch(
+                    "dialog_events.discover_and_register",
+                    return_value=registered,
+                ),
+            ):
+                self.handler.model = None
+                ui.refresh_model_dropdown.reset_mock()
+                self.handler.discover_now()
+                ui.set_model_message.assert_called_with("Loading models...")
+                self.assert_loading(True)
+                self.handler.on_generate(Mock())
+                message = self.handler.show_error.call_args.args[0]
+                self.assertIn("still loading", message)
+
+                self.run_background()
+                self.assert_loading(False)
+                if registered:
+                    ui.refresh_model_dropdown.assert_called_once()
+                else:
+                    ui.refresh_model_dropdown.assert_not_called()
+                    message = ui.set_model_message.call_args.args[0]
+                    self.assertIn("Could not load models", message)
+
+    def test_key_edited_during_discovery_is_not_ignored(self):
+        self.handler.ui.get_selected_model.return_value = None
+        with (
+            patch("dialog_events.discover_and_register", return_value=2),
+            patch("dialog_events.GLib.timeout_add") as schedule,
+        ):
+            self.handler.discover_now()
+            self.handler.dialog.get_api_key.return_value = "new key"
+            self.handler.on_api_key_changed(Mock())
+            schedule.assert_not_called()
+            self.run_background()
+            schedule.assert_called_once()
+        self.handler.ui.refresh_model_dropdown.assert_not_called()
+
+    def test_refresh_restores_the_preferred_model(self):
+        for current, preferred, expected in (
+            ("test/gif", "test/single", "test/gif"),
+            (None, "test/single", "test/single"),
+            ("test/removed", "test/single", "test/single"),
+            # The fallback is the default model, here the first registered.
+            (None, "test/removed", "test/standard"),
+            (None, None, "test/standard"),
+        ):
+            with self.subTest(current=current, preferred=preferred):
+                ui: Any = DreamPrompterUI()
+                ui.has_image = True
+                ui.model_dropdown = Mock()
+                ui.model_dropdown.get_active_id.return_value = current
+                ui.preferred_model = preferred
+                ui.refresh_model_dropdown()
+                ui.model_dropdown.set_active_id.assert_called_once_with(
+                    expected
+                )
 
     def test_mode_and_model_changes_preserve_all_references(self):
         files = self.handler.ui.selected_files.copy()
@@ -906,7 +1152,12 @@ class DialogValidationTests(OfflineTestCase):
             with self.subTest(mode=mode):
                 self.handler.dialog.get_current_mode.return_value = mode
                 self.handler.show_error.reset_mock()
+                edit_radio = self.handler.ui.edit_mode_radio
+                edit_radio.get_active.return_value = mode == "edit"
                 self.handler.on_mode_changed(Mock())
+                self.handler.ui.generate_btn.set_label.assert_called_with(
+                    "Generate Edit" if mode == "edit" else "Generate Image"
+                )
                 self.handler.update_ui_limits()
                 self.handler.on_generate(Mock())
                 self.handler.show_error.assert_called_once()

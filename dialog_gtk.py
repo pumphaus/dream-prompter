@@ -5,12 +5,16 @@ Handles all GTK interface creation and layout
 
 import os
 
-from gi.repository import Gtk, Pango
+from gi.repository import GLib, Gtk, Pango
 
 from i18n import _, ngettext
 from model_settings import ModelParameterManager
 from models import ParameterType
-from models.factory import get_model_by_name, get_models_for_context
+from models.factory import (
+    get_default_model,
+    get_model_by_name,
+    get_models_for_context,
+)
 
 
 class DreamPrompterUI:
@@ -36,6 +40,8 @@ class DreamPrompterUI:
         self.status_label = None
         self.progress_bar = None
         self.model_dropdown = None
+        self.model_spinner = None
+        self.preferred_model = None
         self.model_description_label = None
         self.model_settings_section = None
         self.model_settings_widgets = {}
@@ -133,16 +139,38 @@ class DreamPrompterUI:
             display_text = f"{model.display_name}"
             self.model_dropdown.append(model_name, display_text)
 
-        if current_model and current_model in available_models:
-            self.set_selected_model(current_model)
-        else:
-            tree_model = self.model_dropdown.get_model()
-            if tree_model and len(tree_model) > 0:
-                self.model_dropdown.set_active(0)
+        candidates = [current_model, self.preferred_model]
+        try:
+            candidates.append(get_default_model().name)
+        except RuntimeError:
+            pass
+        for candidate in candidates:
+            if candidate and candidate in available_models:
+                self.set_selected_model(candidate)
+                return
+
+        tree_model = self.model_dropdown.get_model()
+        if tree_model and len(tree_model) > 0:
+            self.model_dropdown.set_active(0)
 
     def set_has_image(self, has_image: bool):
         """Set whether an image is available and refresh model list"""
         self.has_image = has_image
+
+    def set_model_loading(self, loading: bool):
+        """Show or hide the spinner next to the model heading"""
+        if not self.model_spinner:
+            return
+        if loading:
+            self.model_spinner.start()
+        else:
+            self.model_spinner.stop()
+
+    def set_model_message(self, message: str):
+        """Show a message in place of the model description"""
+        if self.model_description_label:
+            text = GLib.markup_escape_text(message)
+            self.model_description_label.set_markup(f"<small>{text}</small>")
 
     def set_selected_model(self, model_name):
         """Set the selected model"""
@@ -224,8 +252,7 @@ class DreamPrompterUI:
     def update_model_description(self, model):
         """Update the model description help text"""
         if self.model_description_label and model:
-            markup = f"<small>{model.description}</small>"
-            self.model_description_label.set_markup(markup)
+            self.set_model_message(model.description)
 
     def update_model_settings_ui(self, model, current_mode=None):
         """Update the model settings UI for the selected model"""
@@ -497,7 +524,13 @@ class DreamPrompterUI:
         title_label = Gtk.Label()
         title_label.set_markup(f"<b>{_('AI Model')}</b>")
         title_label.set_halign(Gtk.Align.START)
-        section_box.pack_start(title_label, False, False, 0)
+
+        # A stopped spinner keeps its space, so the layout does not jump.
+        self.model_spinner = Gtk.Spinner()
+        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_box.pack_start(title_label, False, False, 0)
+        title_box.pack_start(self.model_spinner, False, False, 0)
+        section_box.pack_start(title_box, False, False, 0)
 
         self.model_dropdown = Gtk.ComboBoxText()
 

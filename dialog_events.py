@@ -14,6 +14,8 @@ from models.factory import (
     discover_and_register,
     get_default_model,
     get_model_by_name,
+    load_model_details,
+    model_needs_details,
 )
 from settings import load_settings, store_settings
 
@@ -46,6 +48,7 @@ class DreamPrompterEventHandler:
             self.model = None
         self._discovery_timeout_id = None
         self._discovery_in_flight = False
+        self._details_pending: set[str] = set()
 
         self.threads = DreamPrompterThreads(ui, image, drawable)
         self.threads.set_callbacks(
@@ -116,18 +119,31 @@ class DreamPrompterEventHandler:
         self.update_generate_button_state()
         self._schedule_discovery()
 
-    def _schedule_discovery(self):
-        """Debounce-trigger model discovery from the typed API key."""
+    def discover_now(self):
+        """Load models immediately, without waiting for further typing."""
+        self._cancel_scheduled_discovery()
         api_key = self.dialog.get_api_key()
-        if not api_key or self._discovery_in_flight:
-            return
+        if api_key:
+            self._run_discovery(api_key)
+
+    def _cancel_scheduled_discovery(self):
+        """Drop a pending debounced discovery, if any."""
         if self._discovery_timeout_id is not None:
             GLib.source_remove(self._discovery_timeout_id)
             self._discovery_timeout_id = None
 
+    def _schedule_discovery(self):
+        """Debounce-trigger model discovery from the typed API key."""
+        # While a request is in flight, _finish_discovery notices the new key.
+        if self._discovery_in_flight:
+            return
+        self._cancel_scheduled_discovery()
+        if not self.dialog.get_api_key():
+            return
+
         def on_timeout():
             self._discovery_timeout_id = None
-            self._run_discovery(api_key)
+            self.discover_now()
             return GLib.SOURCE_REMOVE
 
         self._discovery_timeout_id = GLib.timeout_add(
@@ -139,6 +155,9 @@ class DreamPrompterEventHandler:
         if self._discovery_in_flight:
             return
         self._discovery_in_flight = True
+        if not self.model:
+            self.ui.set_model_message(_("Loading models..."))
+        self._update_loading_indicator()
 
         def worker():
             registered = 0
@@ -146,9 +165,7 @@ class DreamPrompterEventHandler:
                 registered = discover_and_register(api_key)
             except Exception as e:
                 print(f"Dream Prompter: model discovery failed: {e}")
-            GLib.idle_add(
-                self._finish_discovery, api_key, registered
-            )
+            GLib.idle_add(self._finish_discovery, api_key, registered)
 
         threading.Thread(
             target=worker, name="dream-prompter-discovery", daemon=True
@@ -157,9 +174,61 @@ class DreamPrompterEventHandler:
     def _finish_discovery(self, api_key: str, registered: int):
         """Refresh the dropdown if this key is still the active one."""
         self._discovery_in_flight = False
-        if registered > 0 and self.dialog.get_api_key() == api_key:
+        current_key = self.dialog.get_api_key()
+        if current_key == api_key and registered > 0:
             self.ui.refresh_model_dropdown()
+        elif not self.model:
+            self.ui.set_model_message(
+                _(
+                    "Could not load models. Check your API key and internet "
+                    "connection."
+                )
+                if current_key == api_key
+                else ""
+            )
+        if current_key != api_key:
+            # The key was edited while the request was running.
+            self._schedule_discovery()
+        self._update_loading_indicator()
         return GLib.SOURCE_REMOVE
+
+    def _load_model_details(self, model_name: str):
+        """Refine the selected model's settings off the main thread."""
+        api_key = self.dialog.get_api_key()
+        if (
+            not api_key
+            or model_name in self._details_pending
+            or not model_needs_details(model_name)
+        ):
+            return
+        self._details_pending.add(model_name)
+
+        def worker():
+            changed = load_model_details(api_key, model_name)
+            GLib.idle_add(self._finish_model_details, model_name, changed)
+
+        threading.Thread(
+            target=worker, name="dream-prompter-details", daemon=True
+        ).start()
+
+    def _finish_model_details(self, model_name: str, changed: bool):
+        """Show refined settings, unless another model is selected by now."""
+        self._details_pending.discard(model_name)
+        if changed and self.ui.get_selected_model() == model_name:
+            model = get_model_by_name(model_name)
+            if model:
+                self.model = model
+                self.ui.update_model_settings_ui(model)
+                self.update_ui_limits()
+        self._update_loading_indicator()
+        return GLib.SOURCE_REMOVE
+
+    def _update_loading_indicator(self):
+        """Spin while the list or the selected model's details are loading."""
+        self.ui.set_model_loading(
+            self._discovery_in_flight
+            or self.ui.get_selected_model() in self._details_pending
+        )
 
     def on_cancel(self, _button):
         """Handle cancel button click"""
@@ -196,7 +265,9 @@ class DreamPrompterEventHandler:
         if not self.model:
             # Discovery is still pending or failed; nothing to run against.
             self.show_error(
-                _("No models available. Check your OpenRouter API key.")
+                _("Models are still loading. Please try again in a moment.")
+                if self._discovery_in_flight
+                else _("No models available. Check your OpenRouter API key.")
             )
             return
 
@@ -247,14 +318,12 @@ class DreamPrompterEventHandler:
                 self.ui.update_files_display()
                 self.update_ui_limits()
                 self.update_generate_button_state()
+                self._load_model_details(selected_model_name)
+                self._update_loading_indicator()
 
     def on_mode_changed(self, _radio_button):
         """Handle mode selection changes"""
         if not self.ui.edit_mode_radio:
-            return
-
-        if not self.model:
-            # No models yet (discovery pending/failed); nothing to limit.
             return
 
         if self.ui.edit_mode_radio.get_active():

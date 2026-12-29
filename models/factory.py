@@ -12,6 +12,8 @@ from . import (
 from .discovery import (
     DiscoveredModel,  # noqa: F401
     discover_and_register,  # noqa: F401
+    load_model_details,  # noqa: F401
+    model_needs_details,  # noqa: F401
 )
 
 
