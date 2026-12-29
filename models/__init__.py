@@ -205,6 +205,11 @@ class BaseModel(ABC):
         """Input formats accepted by the plugin for this model."""
 
     @property
+    def price_label(self) -> str:
+        """Short output price for the model list, empty if unknown."""
+        return ""
+
+    @property
     def transparent_output_format(self) -> OutputFormat | None:
         """Required format when transparent_background is enabled, if any."""
         return None

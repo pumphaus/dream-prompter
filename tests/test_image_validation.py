@@ -916,6 +916,58 @@ class DiscoveryTests(OfflineTestCase):
                     [p.name for p in model.get_parameter_definitions()], names
                 )
 
+    def test_price_labels(self):
+        def price(cost, unit="image", billable="output_image", **extra):
+            return {
+                "billable": billable,
+                "unit": unit,
+                "cost_usd": cost,
+                **extra,
+            }
+
+        # Prices as published by OpenRouter, one list per endpoint.
+        for endpoints, expected in (
+            ([[price(0.04)]], "$0.04/image"),
+            ([[price(0.0184, variant="1k")]], "$0.0184/image"),
+            ([[price(0.13), price(0.17, variant="4k")]], "$0.13–0.17/image"),
+            ([[price(0.2)], [price(0.05)]], "$0.05–0.20/image"),
+            ([[price(0.01125)]], "$0.0113/image"),
+            ([[price(0.00001)]], "<$0.0001/image"),
+            ([[price(0)]], "$0.00/image"),
+            ([[price(0.07, "megapixel")]], "$0.07/megapixel"),
+            (
+                [[price(0.014), price(0.001, "megapixel")]],
+                "$0.014/image",
+            ),
+            (
+                [[price(3e-07, "token", "input_image"), price(3e-05, "token")]],
+                "$30.00/M tokens",
+            ),
+            # Reference images and surcharges are not the output price.
+            (
+                [[price(0.2, billable="input_reference"), price(0.15)]],
+                "$0.15/image",
+            ),
+            ([[price(0.02, "request")]], ""),
+            ([[price(None), price("0.1"), "unexpected"]], ""),
+            ([[]], ""),
+        ):
+            with self.subTest(expected=expected):
+                records = [
+                    {**make_record("endpoint"), "pricing": pricing}
+                    for pricing in endpoints
+                ]
+                model = self.build(make_record("test/m"))
+                self.assertEqual(model.price_label, "")
+                register_model(model)
+                with patch(
+                    "models.discovery._request_json",
+                    return_value={"endpoints": records},
+                ):
+                    # A price alone does not require rebuilding the settings.
+                    self.assertFalse(load_model_details("k", "test/m"))
+                self.assertEqual(model.price_label, expected)
+
     def test_failed_details_keep_the_model_usable_and_retry(self):
         model = get_all_models()["test/standard"]
         for failure in (
@@ -1097,10 +1149,40 @@ class DialogValidationTests(OfflineTestCase):
                 self.assert_loading(False)
                 if registered:
                     ui.refresh_model_dropdown.assert_called_once()
+                    # Prices are covered separately.
+                    self.background.clear()
                 else:
                     ui.refresh_model_dropdown.assert_not_called()
                     message = ui.set_model_message.call_args.args[0]
                     self.assertIn("Could not load models", message)
+
+    def test_prices_load_for_every_model_after_the_list(self):
+        ui = self.handler.ui
+        ui.get_selected_model.return_value = "test/single"
+        with (
+            patch("dialog_events.discover_and_register", return_value=6),
+            patch(
+                "dialog_events.load_model_details",
+                side_effect=lambda _key, name: name != "test/gif",
+            ) as load,
+        ):
+            self.handler.discover_now()
+            self.run_background()
+            ui.refresh_model_dropdown.assert_called_once()
+            load.assert_not_called()
+            while self.background:
+                self.run_background()
+        names = {n for n in get_all_models() if model_needs_details(n)}
+        self.assertGreater(len(names), 1)
+        self.assertEqual({c.args[1] for c in load.call_args_list}, names)
+        self.assertEqual(load.call_count, len(names))
+        self.assertEqual(
+            {c.args[0] for c in ui.update_model_price.call_args_list}, names
+        )
+        # Only the selected model's settings are visible.
+        ui.update_model_settings_ui.assert_called_once_with(
+            get_all_models()["test/single"]
+        )
 
     def test_key_edited_during_discovery_is_not_ignored(self):
         self.handler.ui.get_selected_model.return_value = None

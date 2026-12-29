@@ -16,6 +16,9 @@ from models.factory import (
     get_models_for_context,
 )
 
+# Gtk.ComboBoxText stores each row as (text, id).
+MODEL_ID_COLUMN = 1
+
 
 class DreamPrompterUI:
     """Handles all GTK UI creation and layout"""
@@ -253,6 +256,21 @@ class DreamPrompterUI:
         """Update the model description help text"""
         if self.model_description_label and model:
             self.set_model_message(model.description)
+
+    def update_model_price(self, model_name):
+        """Redraw a model's row in the dropdown once its price is known"""
+        if not self.model_dropdown:
+            return
+        rows = self.model_dropdown.get_model()
+        for row in rows:
+            if row[MODEL_ID_COLUMN] == model_name:
+                rows.row_changed(row.path, row.iter)
+                break
+
+    def _render_model_price(self, _layout, cell, rows, row_iter, _data=None):
+        """Show the price of the model in this dropdown row"""
+        model = get_model_by_name(rows[row_iter][MODEL_ID_COLUMN])
+        cell.set_property("text", model.price_label if model else "")
 
     def update_model_settings_ui(self, model, current_mode=None):
         """Update the model settings UI for the selected model"""
@@ -533,6 +551,17 @@ class DreamPrompterUI:
         section_box.pack_start(title_box, False, False, 0)
 
         self.model_dropdown = Gtk.ComboBoxText()
+        # Shorten names in the button instead of widening the dialog when
+        # prices arrive; the opened list may be as wide as it needs.
+        name_cell = self.model_dropdown.get_cells()[0]
+        name_cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+        self.model_dropdown.set_popup_fixed_width(False)
+        price_cell = Gtk.CellRendererText()
+        price_cell.set_property("xalign", 1.0)
+        self.model_dropdown.pack_end(price_cell, False)
+        self.model_dropdown.set_cell_data_func(
+            price_cell, self._render_model_price
+        )
 
         available_models = get_models_for_context(self.has_image)
         sorted_models = sorted(

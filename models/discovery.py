@@ -5,7 +5,8 @@ Queries the dedicated Image Models API (GET /images/models), builds
 :class:`~models.BaseModel` instances dynamically and registers them in the
 global model registry. That single request is enough to list every model. The
 per-endpoint records (GET /images/models/{id}/endpoints) only refine a model's
-settings and limits, so they are loaded once a model is actually selected.
+settings and limits and add its price, so they are loaded in the background,
+or right away for a model that is selected.
 
 Discovery is best-effort: any failure (bad/absent API key, network error)
 leaves the static registry untouched so the plugin still ships with its
@@ -18,6 +19,7 @@ import http.client
 import json
 import threading
 import urllib.request
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from i18n import _
@@ -268,6 +270,53 @@ def _descriptor_to_parameter(
     return None
 
 
+def _format_price(value: Decimal) -> str:
+    """Format dollars with two to four decimals, as needed."""
+    rounded = value.quantize(Decimal("0.0001"), ROUND_HALF_UP)
+    if not rounded and value:
+        return "<$0.0001"
+    text = f"{rounded:.4f}"
+    while text.endswith("0") and len(text.split(".")[1]) > 2:
+        text = text[:-1]
+    return f"${text}"
+
+
+def _derive_price_label(endpoints: list[dict[str, Any]]) -> str:
+    """
+    Summarize what one output image costs across all endpoints and variants.
+
+    Input images and surcharges are not included. Models billed by token have
+    no fixed price per image, so their token price is shown instead.
+    """
+    prices: dict[str, list[Decimal]] = {}
+    for endpoint in endpoints:
+        for entry in endpoint.get("pricing") or []:
+            if not isinstance(entry, dict):
+                continue
+            cost = entry.get("cost_usd")
+            if (
+                entry.get("billable") != "output_image"
+                or isinstance(cost, bool)
+                or not isinstance(cost, (int, float))
+            ):
+                continue
+            unit = str(entry.get("unit"))
+            prices.setdefault(unit, []).append(Decimal(str(cost)))
+
+    for unit, label, factor in (
+        ("image", _("{price}/image"), 1),
+        ("megapixel", _("{price}/megapixel"), 1),
+        ("token", _("{price}/M tokens"), 1_000_000),
+    ):
+        if unit not in prices:
+            continue
+        low = _format_price(min(prices[unit]) * factor)
+        high = _format_price(max(prices[unit]) * factor)
+        price = low if low == high else f"{low}–{high.removeprefix('$')}"
+        return label.format(price=price)
+    return ""
+
+
 def _derive_max_reference_images(
     model_data: dict[str, Any],
     endpoints: list[dict[str, Any]],
@@ -334,6 +383,7 @@ class DiscoveredModel(BaseModel):
         parameter_definitions: list[ParameterDefinition],
         max_reference_images: int = DEFAULT_MAX_REFERENCE_IMAGES,
         record: dict[str, Any] | None = None,
+        price_label: str = "",
     ) -> None:
         self._id = model_id
         self._name = name or model_id
@@ -341,6 +391,7 @@ class DiscoveredModel(BaseModel):
         self._capabilities = capabilities
         self._parameter_definitions = parameter_definitions
         self._max_reference_images = max_reference_images
+        self._price_label = price_label
         # Kept until the endpoint records have been applied.
         self._record = record
         self._details_lock = threading.Lock()
@@ -378,6 +429,10 @@ class DiscoveredModel(BaseModel):
         return ["image/png", "image/jpeg", "image/webp"]
 
     @property
+    def price_label(self) -> str:
+        return self._price_label
+
+    @property
     def needs_details(self) -> bool:
         """Whether the per-endpoint records have not been applied yet."""
         return self._record is not None
@@ -412,6 +467,7 @@ class DiscoveredModel(BaseModel):
             ] != [vars(p) for p in self._parameter_definitions]
             self._parameter_definitions = parameters
             self._max_reference_images = limit
+            self._price_label = _derive_price_label(endpoints)
             self._record = None
             return changed
 
@@ -480,6 +536,7 @@ def build_model_from_record(
             model_data, endpoints, capabilities
         ),
         record=None if endpoints else model_data,
+        price_label=_derive_price_label(endpoints),
     )
 
 

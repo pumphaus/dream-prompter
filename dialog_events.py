@@ -3,6 +3,7 @@ Event handlers for Dream Prompter dialog
 Handles all user interactions and UI events
 """
 
+import queue
 import threading
 
 from gi.repository import GLib, Gtk
@@ -12,6 +13,7 @@ from i18n import _, ngettext
 from image_validation import InputValidationError, validate_request
 from models.factory import (
     discover_and_register,
+    get_all_models,
     get_default_model,
     get_model_by_name,
     load_model_details,
@@ -22,6 +24,9 @@ from settings import load_settings, store_settings
 # Delay (ms) after the user stops typing an API key before triggering model
 # discovery, so we don't fire an HTTP request on every keystroke.
 API_KEY_DISCOVERY_DEBOUNCE_MS = 700
+
+# Parallel requests used to load the prices of all models.
+PRICE_WORKERS = 8
 
 MIME_TYPE_LABELS = {
     "image/gif": "GIF",
@@ -177,6 +182,7 @@ class DreamPrompterEventHandler:
         current_key = self.dialog.get_api_key()
         if current_key == api_key and registered > 0:
             self.ui.refresh_model_dropdown()
+            self._load_prices(api_key)
         elif not self.model:
             self.ui.set_model_message(
                 _(
@@ -211,9 +217,32 @@ class DreamPrompterEventHandler:
             target=worker, name="dream-prompter-details", daemon=True
         ).start()
 
+    def _load_prices(self, api_key: str):
+        """Load the details of every model, which include its price."""
+        names: queue.SimpleQueue[str] = queue.SimpleQueue()
+        for name in get_all_models():
+            if model_needs_details(name):
+                names.put(name)
+
+        def worker():
+            while True:
+                try:
+                    name = names.get_nowait()
+                except queue.Empty:
+                    return
+                changed = load_model_details(api_key, name)
+                GLib.idle_add(self._finish_model_details, name, changed)
+
+        # Daemon threads, so closing the dialog never waits for prices.
+        for _index in range(min(PRICE_WORKERS, names.qsize())):
+            threading.Thread(
+                target=worker, name="dream-prompter-prices", daemon=True
+            ).start()
+
     def _finish_model_details(self, model_name: str, changed: bool):
         """Show refined settings, unless another model is selected by now."""
         self._details_pending.discard(model_name)
+        self.ui.update_model_price(model_name)
         if changed and self.ui.get_selected_model() == model_name:
             model = get_model_by_name(model_name)
             if model:
