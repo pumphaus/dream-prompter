@@ -18,6 +18,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from i18n import _
+
 from . import (
     BaseModel,
     ModelCapability,
@@ -38,6 +40,12 @@ MAX_INPUT_REFERENCES = 16
 
 # Used when a model accepts images but publishes no input_references limit.
 DEFAULT_MAX_REFERENCE_IMAGES = 10
+
+# Value of an optional number the user has not set; api.py never sends it.
+UNSET_NUMBER = -1
+
+# Largest seed offered; OpenRouter documents no maximum.
+MAX_SEED = 999999999
 
 # Parameters the OpenRouter Images API recognizes. Anything outside this set
 # is rejected with a 400, and the request layer in ``api.py`` already drops
@@ -177,6 +185,34 @@ def _descriptor_to_parameter(
       * ``{type: "range", min, max}``
     """
     desc_type = descriptor.get("type")
+
+    if name == "seed":
+        # Discovery says "boolean" (accepted), but requests need an integer.
+        return ParameterDefinition(
+            name=request_name,
+            param_type=ParameterType.INTEGER,
+            default_value=UNSET_NUMBER,
+            label=_("Seed"),
+            description=_("Set a seed for reproducibility (-1 = random)"),
+            min_value=UNSET_NUMBER,
+            max_value=MAX_SEED,
+            step=1,
+        )
+
+    if name == "output_compression":
+        maximum = descriptor.get("max")
+        return ParameterDefinition(
+            name=request_name,
+            param_type=ParameterType.INTEGER,
+            default_value=UNSET_NUMBER,
+            label=_("Output Compression"),
+            description=_(
+                "Compression level for JPEG and WebP output (-1 = default)"
+            ),
+            min_value=UNSET_NUMBER,
+            max_value=maximum if isinstance(maximum, int) else 100,
+            step=1,
+        )
 
     if desc_type == "boolean":
         # "Present means the parameter is accepted."

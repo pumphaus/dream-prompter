@@ -36,6 +36,7 @@ from models import (  # noqa: E402
     OutputFormat,
     ParameterDefinition,
     ParameterType,
+    register_model,
 )
 from models.discovery import (  # noqa: E402
     DEFAULT_MAX_REFERENCE_IMAGES,
@@ -806,6 +807,50 @@ class DiscoveryTests(OfflineTestCase):
         (parameter,) = model.get_parameter_definitions()
         self.assertEqual(parameter.param_type, ParameterType.CHOICE)
         self.assertEqual(parameter.choices, ["1:1", "16:9"])
+
+    def test_optional_numbers_are_sent_only_when_set(self):
+        # Descriptors as published by OpenRouter for these parameters.
+        model = self.build(
+            make_record(
+                "test/numbers",
+                seed={"type": "boolean"},
+                output_compression={"type": "range", "min": 0, "max": 100},
+                output_format={
+                    "type": "enum",
+                    "values": ["png", "jpeg", "webp"],
+                },
+            )
+        )
+        register_model(model)
+        api = OpenRouterImagesAPI("offline-test", "test/numbers")
+        for settings, expected in (
+            ({}, {}),
+            ({"seed": -1, "output_compression": -1}, {}),
+            ({"seed": 0}, {"seed": 0}),
+            ({"seed": 42}, {"seed": 42}),
+            # Saved by versions that showed the seed as a checkbox.
+            ({"seed": False}, {}),
+            ({"seed": True}, {}),
+            ({"output_compression": 80}, {}),
+            (
+                {"output_compression": 80, "output_format": "jpeg"},
+                {"output_compression": 80},
+            ),
+            (
+                {"output_compression": 0, "output_format": "webp"},
+                {"output_compression": 0},
+            ),
+            ({"output_format": "jpeg"}, {}),
+        ):
+            with self.subTest(settings=settings):
+                payload = api._build_request("p", None, settings)
+                sent = {
+                    key: payload[key]
+                    for key in ("seed", "output_compression")
+                    if key in payload
+                }
+                self.assertEqual(sent, expected)
+                self.assertNotIsInstance(sent.get("seed"), bool)
 
     def test_discovery_registers_models_and_survives_failures(self):
         record = make_record("vendor/new", 14)

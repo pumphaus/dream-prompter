@@ -33,7 +33,7 @@ from image_validation import (
     validate_image,
     validate_request,
 )
-from models.discovery import MAX_INPUT_REFERENCES
+from models.discovery import MAX_INPUT_REFERENCES, UNSET_NUMBER
 from models.factory import get_default_model, get_model_by_name
 from settings import get_model_settings
 
@@ -267,13 +267,20 @@ class OpenRouterImagesAPI:
             value = params[param_key]
             if value is None:
                 continue
-            if openrouter_key == "seed" and value == -1:
+            if (
+                openrouter_key in ("seed", "output_compression")
+                and value == UNSET_NUMBER
+            ):
                 continue
             if openrouter_key == "n" and value <= 0:
                 continue
             if openrouter_key == "output_format" and value:
                 value = OUTPUT_FORMAT_ALIASES.get(value, value)
             payload[openrouter_key] = value
+
+        # Providers may reject compression for formats that do not support it.
+        if payload.get("output_format") not in ("jpeg", "webp"):
+            payload.pop("output_compression", None)
 
         # Flux-style custom dimensions (aspect_ratio=custom) -> size.
         if (

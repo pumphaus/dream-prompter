@@ -137,6 +137,9 @@ class ParameterDefinition:
 
     def _validate_integer(self, value: Any) -> int:
         """Validate integer parameter value"""
+        if isinstance(value, bool):
+            # Saved while this parameter was still shown as a checkbox.
+            return self.default_value
         try:
             val = int(value)
             if self.min_value is not None and val < self.min_value:
