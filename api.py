@@ -33,6 +33,7 @@ from image_validation import (
     validate_image,
     validate_request,
 )
+from models.discovery import MAX_INPUT_REFERENCES
 from models.factory import get_default_model, get_model_by_name
 from settings import get_model_settings
 
@@ -254,7 +255,9 @@ class OpenRouterImagesAPI:
         }
 
         if input_references:
-            payload["input_references"] = input_references[:16]
+            payload["input_references"] = input_references[
+                :MAX_INPUT_REFERENCES
+            ]
 
         params = self.model.build_parameters_dict(user_settings or {})
 

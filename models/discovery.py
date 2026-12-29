@@ -33,6 +33,12 @@ IMAGE_MODELS_PATH = "/images/models"
 REQUEST_TIMEOUT_SECONDS = 15
 DISCOVERY_TIMEOUT_SECONDS = 15
 
+# Most input images api.py sends in one request, including the edited image.
+MAX_INPUT_REFERENCES = 16
+
+# Used when a model accepts images but publishes no input_references limit.
+DEFAULT_MAX_REFERENCE_IMAGES = 10
+
 # Parameters the OpenRouter Images API recognizes. Anything outside this set
 # is rejected with a 400, and the request layer in ``api.py`` already drops
 # unknown keys, so we only surface known-good fields from discovery.
@@ -221,6 +227,40 @@ def _descriptor_to_parameter(
     return None
 
 
+def _derive_max_reference_images(
+    model_data: dict[str, Any],
+    endpoints: list[dict[str, Any]],
+    capabilities: ModelCapability,
+) -> int:
+    """
+    Read the input image limit published as ``input_references``.
+
+    OpenRouter may route to any endpoint, so the strictest endpoint wins; the
+    model-level record is only used when no endpoint publishes a limit.
+    """
+    if capabilities == ModelCapability.GENERATE:
+        return 0
+
+    def published_limits(records: list[dict[str, Any]]) -> list[int]:
+        limits = []
+        for record in records:
+            params = record.get("supported_parameters")
+            if not isinstance(params, dict):
+                continue
+            descriptor = params.get("input_references")
+            if not isinstance(descriptor, dict):
+                continue
+            maximum = descriptor.get("max")
+            if isinstance(maximum, (int, float)):
+                limits.append(max(0, int(maximum)))
+        return limits
+
+    limits = published_limits(endpoints) or published_limits([model_data])
+    if not limits:
+        return DEFAULT_MAX_REFERENCE_IMAGES
+    return min(*limits, MAX_INPUT_REFERENCES)
+
+
 def _derive_capabilities(modalities: dict[str, Any]) -> ModelCapability:
     """Derive ModelCapability from input/output modalities."""
     inputs = modalities.get("input_modalities") or []
@@ -251,7 +291,7 @@ class DiscoveredModel(BaseModel):
         description: str,
         capabilities: ModelCapability,
         parameter_definitions: list[ParameterDefinition],
-        max_reference_images: int = 10,
+        max_reference_images: int = DEFAULT_MAX_REFERENCE_IMAGES,
     ) -> None:
         self._id = model_id
         self._name = name or model_id
@@ -346,6 +386,9 @@ def build_model_from_record(
         description=model_data.get("description") or "",
         capabilities=capabilities,
         parameter_definitions=parameters,
+        max_reference_images=_derive_max_reference_images(
+            model_data, endpoints, capabilities
+        ),
     )
 
 
